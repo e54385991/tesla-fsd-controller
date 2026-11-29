@@ -26,8 +26,8 @@
 | 管理面板 | `http://9.9.9.9:10010/` |
 | mDNS | `http://fsd.local:10010/` |
 | DNS 过滤 | 首次启动默认开启 |
-| 默认白名单 | 50 条基础 / 地图 / QQ 音乐 / 网易云 / 豆包 / 阿里云 NTP 域名；hermes 车控可选（见下文） |
-| 默认黑名单 | 12 条：控车/配置、母舰、语音助手、遥测、hermes、升级与 `amazonaws.com.cn`（见下文） |
+| 默认白名单 | 54 条基础 / 地图 / QQ 音乐 / 网易云 / 豆包 / 阿里云 NTP 域名；hermes 车控可选（见下文） |
+| 默认黑名单 | 23 条：控车/配置、母舰、语音助手、hermes/遥测/流媒体、文件/OTA 与 AWS/S3（见下文） |
 | FSD 下发 | 默认关闭（可在面板一键开启，`reply` 模式，443/4567 按需启停） |
 
 > 首次启动、恢复出厂或执行 `erase_flash` 后，设备使用上述默认值。之后在面板里改过的配置会保存在 NVS，重启不会丢失。
@@ -39,7 +39,7 @@
 每个环境生成两个文件：
 
 - **`<env>_v1.4.35.bin`**：合并固件，含 bootloader + 分区表 + app，首次刷机 / 清空重刷时从 `0x0` 写入。
-- **`<env>_v1.4.35_ota.bin`**：仅 app，供 Web 面板 OTA 或在线升级使用。
+- **`<env>_v1.4.35_ota.bin`**：仅 app，用于在 Web 管理页手动上传升级。
 
 完整资产见 [Releases](../../releases/latest)。
 
@@ -116,7 +116,7 @@ Windows 把串口换成 `COMx`。ESP32-S3 进入下载模式：按住 **BOOT**�
 
 ### 默认白名单
 
-首次启动会写入以下 50 条规则。固件内部用空格分隔，这里按类别换行，方便阅读和复制：
+首次启动会写入以下 54 条规则。固件内部用空格分隔，这里按类别换行，方便阅读和复制：
 
 ```text
 connman.vn.cloud.tesla.cn
@@ -140,6 +140,7 @@ bcebos.com
 qq.com
 qlogo.cn
 gtimg.cn
+gtimg.com
 qpic.cn
 tencentmusic.com
 bdycdn.cn
@@ -151,6 +152,9 @@ music-file.y.qq.com
 qpic.y.qq.com
 isure6.stream.qqmusic.qq.com
 isure6-stream-qqmusic.a.bdycdn.cn
+aisee.tv
+lrts.me
+myapp.com
 
 163.com
 126.com
@@ -178,24 +182,37 @@ snssdk.com
 bytedance.com
 ```
 
-> 说明：v9 在 v8 基础上加入阿里云 NTP（`ntp1/2/3.aliyun.com`），保证车机时间同步可用；v8 曾显式补上 QQ 音乐域名，仍不放行 `www.tesla.cn`。老版本默认列表会自动迁移到 v9，自定义过的列表不动。`baidu.com` / `bdimg.com` / `bcebos.com` 覆盖百度地图与 CDN；`qq.com` 覆盖 QQ 音乐全部子域；`163.com` / `126.com` / `126.net` / `netease.com` 覆盖网易云音乐；`*.apple.com` 覆盖 Apple Music 子域，`mzstatic.com` 覆盖封面与静态资源；豆包及字节 CDN 均使用父域规则，天然覆盖其所有子域。
+> 说明：v10 在 v9 基础上补齐 QQ 音乐实际访问、但未被父域覆盖的 4 个域名：`gtimg.com`（`thirdparty.gtimg.com` 等腾讯 CDN）、`aisee.tv`（全民K歌音频）、`lrts.me`（懒人听书）、`myapp.com`（NS 为 `qq.com`，QQ 音乐 SDK 下载）。42 条 QQ 音乐域名里其余 38 条已由 `qq.com` / `tencentmusic.com` / `bdycdn.cn` 覆盖，不重复添加。v9 及更老默认列表会自动迁移到 v10，自定义过的列表不动；`www.tesla.cn` 仍不放行。`baidu.com` / `bdimg.com` / `bcebos.com` 覆盖百度地图与 CDN；`qq.com` 覆盖 QQ 音乐全部子域；`163.com` / `126.com` / `126.net` / `netease.com` 覆盖网易云音乐；`*.apple.com` 覆盖 Apple Music 子域，`mzstatic.com` 覆盖封面与静态资源；豆包及字节 CDN 均使用父域规则，天然覆盖其所有子域。
 
 ### 默认黑名单
 
 ```text
 api-prd.vn.cloud.tesla.cn
+api-ap-prd.vn.cloud.tesla.cn
+device-api.prd.cn.vn.cloud.tesla.cn
 mothership.vn.teslamotors.com
 mothership.vn.cloud.tesla.cn
 assistant-api.prd.cnn1.vn.cloud.tesla.cn
-telemetry-prd.vn.cloud.tesla.cn
-hermes-stream-prd.vn.cloud.tesla.cn
-hermes-prd.vn.cloud.tesla.cn
 apigateway-x2-trigger.tesla.cn
+hermes-prd.vn.cloud.tesla.cn
+hermes-stream-prd.vn.cloud.tesla.cn
+hermes-x2-api.prd.vn.cloud.tesla.cn
+signaling.vn.cloud.tesla.cn
+telemetry-prd.vn.cloud.tesla.cn
+streaming.vn.cloud.tesla.cn
+tesla.services.vn.cloud.tesla.cn
 vehicle-files.prd.cnn1.vn.cloud.tesla.cn
 vehicle-files.prd.cn1.vn.cloud.tesla.cn
+vehicle-files.tesla.cn
 upgrade.vn.cloud.tesla.cn
+firmware.tesla.cn
 amazonaws.com.cn
+amazonaws.com
+tesla-hermes-snapshot-motors.s3.cn-north-1.amazonaws.com.cn
+tesla-hermes-snapshot-motors.s3.amazonaws.com
 ```
+
+> v8 在 v7 基础上按实车 DNS 抓包补齐：`api-ap-prd` / `device-api`（与 `api-prd` 共用同一 ELB）、`hermes-x2-api`（独立 IP）、`signaling`、`streaming`、`tesla.services.vn.cloud.tesla.cn`（覆盖 `str01/02/03-prd` 流媒体）、`vehicle-files.tesla.cn`、`firmware.tesla.cn`，以及 `amazonaws.com` 和 Hermes 快照 S3（中国区与全球区同名 bucket 都存在）。母舰、语音助手和 `hermes-prd` 继续保留在默认黑名单中；启用「hermes 远程车控」时仍按原逻辑临时移除 `hermes-prd`。`api-prd` / `api-ap-prd` / `device-api` / `str01-03` 当前解析到同一组 IP，显式列出是为了后续 IP 变化、IP 层缓存和审计可读性。
 
 ### 特殊域名
 
@@ -206,6 +223,7 @@ amazonaws.com.cn
   **Model S/X 不开启也会请求配置，且 S/X 请勿开启本项**。
 - 需要远程车控时，在管理页勾选 **「启用 hermes 远程车控」**；会弹出 **10 秒倒计时确认**，倒计时结束前「确认启用」按钮不可点。
 - 确认后固件把它追加到白名单**最后一项**，并**临时从黑名单移除**；取消勾选立即从白名单移除（任意位置）并**重新加回黑名单**，其他域名不受影响。
+- 开关**只放行 `hermes-prd`**；`hermes-stream-prd`、`hermes-x2-api`、`signaling` 仍留在黑名单 / 默认拒绝，不会被一起放行。
 - 默认黑名单在重启/恢复默认后生效；启用状态会随当前列表持久化。
 - FSD 下发时可能需要保持开启，让车机认为在线并主动请求配置。
 - 存在被 Tesla 封禁 FSD 权限的风险；风险自担。
@@ -292,8 +310,9 @@ amazonaws.com.cn
 | PC 20 字段 | 602 | `241cb01b81a2b9c8b9f389a471bcbc94` | `payload.json` 原版（`disable_cabin_camera:true`） |
 | 16 字段 | 476 | `b61035d9dea38e737fbf8195ccb39f2c` | `payload-16f.json` |
 | 官方 282B | 282 | `c212a75ca858750ac302093c138991f2` | `payload-282b.json` |
-| CN 全量 62 字段 | 2031 | `f69da5d74c1a4bcae4a6bbdf1128c91a` | 用户提供的 CN 配置（Monarch / 限速 / 城市与备选路线 / 红绿灯倒计时 / 语音导航模式 / CHN 地区覆盖；不含 vendor maneuver） |
-| CN 旧版 46 字段 | 1466 | `0ea421e01be6b6e8f66a8fb752970bb3` | 上一版 CN 配置（保留以便回退，字段集合更少） |
+| CN 全量 62 字段 | 2032 | `c3b384665f0fc775b7f3ab1d34f34ca8` | 用户提供的 CN 配置（Monarch / 限速 / 城市与备选路线 / 红绿灯倒计时 / 语音导航模式 / CHN 地区覆盖；`autopilot_snapshots` 默认 `false`；不含 vendor maneuver） |
+| CN 旧版 46 字段 | 1467 | `ee55a631e690545d9c4a8437ec95f21e` | 上一版 CN 配置（保留以便回退，字段集合更少；`autopilot_snapshots` 默认 `false`） |
+| 默认+导航增强 | 1499 | `5cb1261ebabca0bdbaf03e5ae2c65fa0` | 默认 22 字段 + CN 全量中的导航类字段（实时路况 / 备选路线 / MPP / 地图与重规划 / 红绿灯倒计时 / 语音导航 / 测速摄像头等），不含 Autopilot 驾驶类扩展与地区覆盖 |
 
 默认载荷保存到 SPIFFS，重启保持。**下发时间线（配置变更 → 车机取配置）与下发记录各保留最近 5 条并写入 NVS，重启保持**；完整命中 / 握手 / 请求明细日志只保存在 RAM，重启清空，不占闪存。
 
@@ -379,17 +398,11 @@ ESP32-S3 Wi-Fi 桥接固件在 `http://9.9.9.9:10010/client-config` 提供配置
 
 ---
 
-## OTA 升级
+## 本地 OTA 升级
 
-### 在线升级
-
-管理页「在线更新」会查询 GitHub Releases，比较版本号。有新版本时下载对应 `<env>_v<ver>_ota.bin`，校验后写入并重启。
-
-### 本地上传
-
-1. 编译后项目根目录生成 `<env>_v<ver>_ota.bin`。
-2. 管理页选择该文件上传。
-3. 等待进度完成，设备自动重启。
+1. 从 Releases 下载对应板型的 `<env>_v<ver>_ota.bin`，或从源码编译生成。
+2. 在管理页的「固件 OTA」区选中文件，点击「上传并重启」。
+3. 等待上传完成，设备自动重启。
 
 > ⚠️ OTA 必须用 `_ota.bin`，不能用合并固件，否则会报 `Wrong Magic Byte`。
 >
@@ -411,7 +424,7 @@ ESP32-S3 Wi-Fi 桥接固件在 `http://9.9.9.9:10010/client-config` 提供配置
 | 命令 | 作用 |
 |---|---|
 | `fsd-payload` | 打印当前 compact JSON |
-| `fsd-default` / `fsd-16f` / `fsd-282b` / `fsd-2031` / `fsd-1466` | 加载预设并写入 SPIFFS（`fsd-1990`/`fsd-2020` 兼容别名；`fsd-1466` = 旧版 46 字段） |
+| `fsd-default` / `fsd-nav` / `fsd-16f` / `fsd-282b` / `fsd-2031` / `fsd-1466` | 加载预设并写入 SPIFFS（`fsd-nav` = 默认+导航增强；`fsd-1990`/`fsd-2020` 兼容别名；`fsd-1466` = 旧版 46 字段） |
 | `net-test` | 检查上游 DNS + TCP 到 `api-prd` |
 | `wifi-diag` | 打印载荷 / 命中 / 握手计数、堆、PSRAM、SPIFFS |
 | `wifi-list` | 列出已保存上游 |
@@ -517,7 +530,7 @@ include/
   mod_dns.h               DNS 黑白名单、LRU 缓存、IP 拦截缓存
   mod_fsd_mock.h          FSD 下发状态与接口
   mod_client_config.h     client-config 发布 / 回滚
-  mod_ota.h               在线 OTA
+  mod_ota.h               OTA 分区查询 / 回退
   mod_log.h               RAM / SPIFFS 日志
   mod_thermal.h           芯片温度监控与热回退
   lwip_hooks.h            lwIP 转发钩子

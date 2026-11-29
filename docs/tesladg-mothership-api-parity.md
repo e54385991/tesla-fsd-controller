@@ -313,11 +313,12 @@ mothership.vn.cloud.tesla.cn
 
 FSD hijack runs before the DNS allow/block decision, matching the PC chain.
 With FSD disabled, the blacklist prevents direct external mothership/api-prd
-access. Old v3/v4 default blocklists migrate automatically.
+access. Old v3–v7 default blocklists migrate automatically; the full v8 list
+(23 entries) is documented in `README.md`.
 
 The allowlist and blocklist each have a one-click **Restore Default** action in
 all three UIs. It calls `/api/wifi-bridge/set?dnsReset=allow|block|all`, which
-reads `kTeslaMinAllowV9` / `kTeslaMinBlockV7` directly and re-enables DNS
+reads `kTeslaMinAllowV10` / `kTeslaMinBlockV8` directly and re-enables DNS
 filtering; the old preset buttons have been removed.
 
 ## Verification commands

@@ -2380,6 +2380,10 @@ bool loadPreset(const char* name, char* error, size_t errorSize) {
         strcasecmp(name, "cn46") == 0) {
         return setPayload(kFsdPayloadCn46, strlen(kFsdPayloadCn46), error, errorSize, "preset");
     }
+    if (strcasecmp(name, "defaultnav") == 0 || strcasecmp(name, "default-nav") == 0 ||
+        strcasecmp(name, "nav") == 0 || strcasecmp(name, "navplus") == 0) {
+        return setPayload(kFsdPayloadDefaultNav, strlen(kFsdPayloadDefaultNav), error, errorSize, "preset");
+    }
     snprintf(error, errorSize, "unknown_preset");
     return false;
 }

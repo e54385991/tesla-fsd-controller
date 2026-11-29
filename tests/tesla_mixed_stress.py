@@ -97,8 +97,8 @@ MGMT_PATHS = [
     "/", "/fsd", "/client-config", "/manifest.json",
     "/api/status", "/api/wifi-bridge/status", "/api/fsd-mock/payload",
     "/api/fsd-mock/hits", "/api/fsd-mock/handshakes",
-    "/api/fsd-mock/config-history", "/api/log", "/api/ota/status",
-    "/api/ota/partinfo", "/api/unknown", "/api/status?x=" + "A" * 512,
+    "/api/fsd-mock/config-history", "/api/log", "/api/ota/partinfo",
+    "/api/unknown", "/api/status?x=" + "A" * 512,
     "/api/wifi-bridge/status?token=WRONG", "/tesla", "/feature_configuration",
 ]
 TESLA_HEADERS = {

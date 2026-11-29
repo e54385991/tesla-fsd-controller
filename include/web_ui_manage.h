@@ -13,7 +13,7 @@ body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.5 "Segoe UI",system-u
 header{padding:12px 18px;border-bottom:1px solid #30363d;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
 h1{font-size:16px;margin:0}.dim{color:#8b949e}
 .badge{border:1px solid #30363d;border-radius:999px;padding:2px 9px;font-size:12px;color:#8b949e}
-.badge.ok{color:#3fb950;border-color:#238636}.badge.bad{color:#f85149;border-color:#da3633}
+.badge.ok{color:#3fb950;border-color:#238636}.badge.bad{color:#f85149;border-color:#da3633}.badge.warn{color:#e3b341;border-color:#9e6a03}
 .wrap{padding:16px 18px;max-width:1100px;margin:0 auto}
 .danger-alert{margin-bottom:12px;padding:10px 12px;border:1px solid #f85149;border-radius:8px;background:#34191d;color:#ffdcd7}
 .danger-alert strong{display:block;margin-bottom:2px}
@@ -87,6 +87,8 @@ dialog.box{color:#e6edf3}dialog::backdrop{background:rgba(0,0,0,.72)}
 
   <section><h2>上游 Wi-Fi（可选）</h2><div class="body">
     <label><input type="checkbox" id="upEn"> 启用上游（AP+STA；AP 会跟随上游信道）</label>
+    <div class="msg bad" id="upFailure" role="status" hidden></div>
+    <div class="msg" id="upRetry" hidden></div>
     <table><thead><tr><th>SSID</th><th>状态</th><th></th></tr></thead><tbody id="netRows"></tbody></table>
     <label>添加/更新上游</label>
     <input type="text" id="netSsid" maxlength="32" placeholder="SSID">
@@ -109,7 +111,7 @@ dialog.box{color:#e6edf3}dialog::backdrop{background:rgba(0,0,0,.72)}
     <button id="dnsResetAllow">白名单恢复默认</button>
     <button id="dnsResetBlock">黑名单恢复默认</button>
     <div style="margin-top:8px;padding:8px 10px;border:1px solid #9e6a03;border-radius:6px;background:#2d2103;color:#e3b341;font-size:12px;line-height:1.6">
-      ⚠️ hermes-prd.vn.cloud.tesla.cn 默认在<b>黑名单</b>（无车控版更安全）。仅 <b>Model 3/Y</b> 可能需要开启，以便 FSD 下发时让车机认为在线并请求配置；<b>Model S/X 不开启也会请求配置，且 S/X 请勿开启</b>。勾选需等待 10 秒确认，确认后追加到白名单末尾并<b>临时从黑名单移除</b>，取消勾选后自动恢复黑名单；存在被封禁 FSD 权限的风险。<br>
+      ⚠️ hermes-prd.vn.cloud.tesla.cn 默认在<b>黑名单</b>（无车控版更安全）。仅 <b>Model 3/Y</b> 可能需要开启，以便 FSD 下发时让车机认为在线并请求配置；<b>Model S/X 不开启也会请求配置，且 S/X 请勿开启</b>。勾选需等待 10 秒确认，确认后追加到白名单末尾并<b>临时从黑名单移除</b>，取消勾选后自动恢复黑名单；<b>只放行 hermes-prd</b>，hermes-stream-prd / hermes-x2-api / signaling 仍保持黑名单阻断；存在被封禁 FSD 权限的风险。<br>
       ⛔ api-prd.vn.cloud.tesla.cn 默认在黑名单：车机恢复出厂后如 QQ 音乐无法显示扫码登录 / 网易云音乐异常，可先加入白名单（同长度白名单优先）；放行后云端可能改写 FSD 配置，风险自担。音乐恢复后请立刻移回黑名单或断开 Wi-Fi。<br>
       ⛔ mothership.vn.teslamotors.com / mothership.vn.cloud.tesla.cn 默认在外网黑名单；FSD 开启时按 Windows 版劫持到本机 443/4567，关闭后阻断直连。<br>
       ⛔ assistant-api.prd.cnn1.vn.cloud.tesla.cn 默认在外网黑名单（语音助手 / 配置端点），避免云端下发配置。
@@ -150,8 +152,6 @@ dialog.box{color:#e6edf3}dialog::backdrop{background:rgba(0,0,0,.72)}
   <section><h2>固件 OTA</h2><div class="body">
     <label>上传 .bin（app 镜像）</label><input type="file" id="otaFile" accept=".bin">
     <button class="primary" id="otaBtn">上传并重启</button>
-    <button id="otaCheck">检查在线版本</button>
-    <button id="otaPull">下载并安装最新版</button>
     <div class="msg" id="otaMsg"></div>
   </div></section>
 
@@ -173,7 +173,7 @@ dialog.box{color:#e6edf3}dialog::backdrop{background:rgba(0,0,0,.72)}
 <div class="overlay" id="hermesConfirm"><div class="box" style="max-width:540px">
   <h3 style="color:#e3b341">⚠️ 启用 hermes 远程车控？</h3>
   <div style="font-size:12px;line-height:1.8;color:#e3b341">
-    • 启用后会把 <code>hermes-prd.vn.cloud.tesla.cn</code> 追加到白名单最后一项，并<b>临时从黑名单移除</b>（取消勾选后恢复黑名单）。<br>
+    • 启用后会把 <code>hermes-prd.vn.cloud.tesla.cn</code> 追加到白名单最后一项，并<b>临时从黑名单移除</b>（取消勾选后恢复黑名单）。<b>只放行 hermes-prd</b>；hermes-stream-prd / hermes-x2-api / signaling 仍保持黑名单阻断。<br>
     • <b>仅 Model 3/Y 可能需要开启</b>，让车机认为在线并主动请求配置。<br>
     • <b>Model S/X 不开启也会请求配置；S/X 请勿开启本项</b>。<br>
     • 存在被 Tesla 封禁 FSD 权限的风险。<br>
@@ -198,6 +198,7 @@ dialog.box{color:#e6edf3}dialog::backdrop{background:rgba(0,0,0,.72)}
 var token=''; try{token=sessionStorage.getItem('fsd_tok')||'';}catch(e){}
 var busy=false;
 var refreshQueued=false, bridgeWriteVersion=0;
+var upstreamState='', upstreamRetryAt=null, upstreamRetrySsid='', lastPollAt=0;
 var pendingAfterPin=null;
 var HERMES_DOMAIN='hermes-prd.vn.cloud.tesla.cn';
 var dnsSwitch=document.getElementById('dnsEn');
@@ -225,8 +226,8 @@ function setMsg(id,t,ok){var e=document.getElementById(id);e.textContent=t||'';e
 function barColor(p){return p>=85?'#f85149':(p>=65?'#d29922':'#3fb950');}
 function setBar(id,p){var el=document.getElementById(id);if(!el)return;var v=(p!=null&&isFinite(p))?Math.max(0,Math.min(100,Number(p))):0;el.style.width=v.toFixed(1)+'%';el.style.background=barColor(v);}
 function fmtKb(b){return (Number(b||0)/1024).toFixed(1)+' KB';}
-async function getText(u){var r=await fetch(q(u),{cache:'no-store'});if(r.status===403){showPin();throw new Error('auth');}if(!r.ok)throw new Error('HTTP '+r.status);return await r.text();}
-async function getJson(u){return JSON.parse(await getText(u));}
+async function getText(u,signal){var r=await fetch(q(u),{cache:'no-store',signal:signal});if(r.status===403){showPin();throw new Error('auth');}if(!r.ok)throw new Error('HTTP '+r.status);return await r.text();}
+async function getJson(u,signal){return JSON.parse(await getText(u,signal));}
 function syncDnsRule(id,saved){
   var input=document.getElementById(id);
   saved=saved.replace(/\r\n?/g,'\n');
@@ -266,17 +267,106 @@ function renderDnsStatus(d){
   modeEl.textContent=reasons.length?'AP 上游访问已阻断':'默认拒绝：仅放行白名单（'+(d.dnsAllowCount||0)+' 条'+(ipMode===2?' · 严格 IP 白名单':'')+'）';
   modeEl.style.color=reasons.length?'#f85149':'#3fb950';
 }
+function upstreamFailureText(d){
+  var failure=d.upstreamFailure;
+  if(!failure)return '';
+  var reasons={
+    auth_fail:'认证失败，请检查密码和热点安全设置',
+    auth_expire:'热点认证超时',
+    '4way_timeout':'Wi-Fi 握手超时，请检查密码和信号',
+    handshake_timeout:'Wi-Fi 握手超时，请检查密码和信号',
+    gtk_timeout:'Wi-Fi 密钥更新超时',
+    no_ap_found:'找不到热点，请检查热点是否开启',
+    security_mismatch:'热点的 Wi-Fi 安全设置不兼容',
+    signal_too_weak:'热点信号过弱',
+    beacon_timeout:'热点信号丢失',
+    assoc_expire:'热点关联超时或连接失去响应',
+    assoc_fail:'热点拒绝关联',
+    assoc_leave:'与热点断开',
+    connection_fail:'Wi-Fi 连接失败',
+    ap_tsf_reset:'热点时间同步异常',
+    roaming:'Wi-Fi 漫游导致连接中断'
+  };
+  var errors={
+    start_failed:'Wi-Fi 驱动未能启动本次连接',
+    connect_timeout:'连接热点超时',
+    dhcp_timeout:'获取 IP 地址超时，请检查热点的 DHCP 服务',
+    link_lost:'Wi-Fi 链路中断',
+    ip_lost:'上游 IP 地址丢失'
+  };
+  var reason=failure.code==='disconnect'
+    ?(reasons[d.upstreamLastReasonText]||'Wi-Fi 连接中断')
+    :(errors[failure.code]||'Wi-Fi 连接异常');
+  return '上次异常 · '+(failure.ssid?failure.ssid+'：':'')+reason+
+    (d.upstreamLastReason?'（原因码 '+d.upstreamLastReason+'）':'');
+}
+function setUpstreamDetail(id,text){
+  var el=document.getElementById(id);
+  if(el.textContent!==text)el.textContent=text;
+  el.hidden=!text;
+}
+function renderUpstreamRetry(){
+  var text='', target=upstreamRetrySsid?'「'+upstreamRetrySsid+'」':'';
+  if(upstreamState==='thermal_paused')text='降温后自动恢复连接';
+  else if(upstreamState==='waiting_for_scan')text='扫描完成后自动连接'+target;
+  else if(upstreamRetryAt!==null){
+    var seconds=Math.ceil(Math.max(0,upstreamRetryAt-performance.now())/1000);
+    text=seconds>0?seconds+' 秒后重试'+target:'正在确认重试状态…';
+  }
+  setUpstreamDetail('upRetry',text);
+}
+function renderUpstreamStatus(d){
+  upstreamState=d.upstreamState||'';
+  upstreamRetrySsid=d.upstreamRetrySSID||'';
+  upstreamRetryAt=upstreamState==='retry_wait'&&Number.isFinite(d.upstreamRetryInMs)
+    ?performance.now()+Math.max(0,d.upstreamRetryInMs):null;
+  var connected=!!d.upstreamConnected;
+  var connecting=upstreamState==='connecting'||upstreamState==='obtaining_ip';
+  var label=d.upstreamStatus||(connected?'已连接':(d.upstreamEnable?'未连接':'未启用'));
+  var badge=document.getElementById('bUp');
+  badge.textContent='上游：'+(connected?(d.upstreamSSID||label):label);
+  badge.className='badge'+(connected?' ok':(d.upstreamFailure?' bad':(d.upstreamEnable?' warn':'')));
+  document.getElementById('upSsid').textContent=connected?(d.upstreamSSID||label):label;
+  document.getElementById('upIp').textContent=connected?[d.upstreamIP,d.upstreamSignal].filter(Boolean).join(' · '):(connecting?d.upstreamSSID||'':'');
+  document.getElementById('upEn').checked=!!d.upstreamEnable;
+  setUpstreamDetail('upFailure',upstreamFailureText(d));
+  renderUpstreamRetry();
+
+  document.getElementById('netRows').innerHTML=(d.upstreamNetworks||[]).map(function(n){
+    var state='未连接', style='class="dim"';
+    var failed=d.upstreamFailure&&d.upstreamFailure.ssid===n.ssid;
+    if(n.connected){state='已连接';style='style="color:#3fb950"';}
+    else if(n.active&&connecting){state=label;style='style="color:#e3b341"';}
+    else if(upstreamRetrySsid===n.ssid){state=upstreamState==='waiting_for_scan'?'等待扫描完成':(failed?'失败，等待重试':'等待重试');style='style="color:#e3b341"';}
+    else if(failed){state='最近连接异常';style='style="color:#f85149"';}
+    return '<tr><td>'+esc(n.ssid)+'</td><td><span '+style+'>'+esc(state)+'</span></td><td><button class="red" data-del="'+esc(n.ssid)+'">删除</button></td></tr>';
+  }).join('')||'<tr><td colspan="3" class="dim">无已保存上游</td></tr>';
+  document.querySelectorAll('[data-del]').forEach(function(b){b.onclick=function(){delNet(b.getAttribute('data-del'));};});
+}
+function tickUpstreamStatus(){
+  if(document.hidden)return;
+  // The countdown runs locally. Poll sooner only to observe state transitions.
+  if(upstreamRetryAt!==null)renderUpstreamRetry();
+  var now=performance.now();
+  var due=upstreamRetryAt!==null&&now>=upstreamRetryAt;
+  var active=['idle','connecting','obtaining_ip','waiting_for_scan'].includes(upstreamState);
+  if(!busy&&(due||active)&&now-lastPollAt>=900)refresh();
+}
 async function refresh(){
   if(document.hidden)return;
   if(busy){refreshQueued=true;return;}
   busy=true;
+  lastPollAt=performance.now();
   var version=bridgeWriteVersion;
+  var controller=typeof AbortController==='function'?new AbortController():null;
+  var timeout=controller&&setTimeout(function(){controller.abort();},5000);
+  var d;
   try{
-    var d=await getJson('/api/wifi-bridge/status'), hasFsd=!!d.fsdMock, f=d.fsdMock||{};
+    d=await getJson('/api/wifi-bridge/status',controller?controller.signal:undefined);
     if(version!==bridgeWriteVersion)return;
+    var hasFsd=!!d.fsdMock, f=d.fsdMock||{};
     document.querySelectorAll('.fsd-only').forEach(function(el){el.style.display=hasFsd?'':'none';});
-    document.getElementById('bUp').textContent='上游：'+(d.upstreamConnected?(d.upstreamSSID||'已连接'):'未启用');
-    document.getElementById('bUp').className='badge '+(d.upstreamConnected?'ok':'');
+    renderUpstreamStatus(d);
     var fsdBadge=document.getElementById('bFsd');
     if(f.enabled&&!f.active){fsdBadge.textContent='FSD：未监听（自动恢复中）';fsdBadge.className='badge bad';}
     else if(f.enabled&&f.autoOffPending){fsdBadge.textContent='FSD：已下发 · '+(f.autoOffRemainingSec||0)+'s 后自动关闭';fsdBadge.className='badge ok';}
@@ -294,9 +384,6 @@ async function refresh(){
     document.getElementById('apCh').textContent=d.channel==null?'--':d.channel;
     document.getElementById('apSta').textContent=d.apStations==null?'0':d.apStations;
     document.getElementById('apWarn').style.display=d.apPassDefault?'':'none';
-    document.getElementById('upSsid').textContent=d.upstreamConnected?(d.upstreamSSID||'--'):'未连接';
-    document.getElementById('upIp').textContent=d.upstreamConnected?(d.upstreamIP||''):(d.upstreamStatus||'');
-    document.getElementById('upEn').checked=!!d.upstreamEnable;
     document.getElementById('fsdPayload').textContent=(f.bytes||0)+' B / '+(f.md5||'').slice(0,10)+' / '+(f.fields||0)+' 字段';
     document.getElementById('fsdHits').textContent=(f.hits||0)+' / '+(f.dnsRedirects||0);
     document.getElementById('cpu0Val').textContent=c0!=null?(c0.toFixed(1)+'%'):'--';
@@ -324,11 +411,6 @@ async function refresh(){
     var fhEl=document.getElementById('fsdHealth');
     fhEl.textContent=fh;
     fhEl.style.color=((f.enabled&&!f.active)||f.lastError)?'#f85149':(f.active&&f.enabled?'#3fb950':'#8b949e');
-    var nets=d.upstreamNetworks||[];
-    document.getElementById('netRows').innerHTML=nets.map(function(n){
-      return '<tr><td>'+esc(n.ssid)+'</td><td>'+(n.connected?'<span style="color:#3fb950">已连接</span>':(n.active?'<span style="color:#d29922">连接中</span>':'<span class="dim">未连接</span>'))+'</td><td><button class="red" data-del="'+esc(n.ssid)+'">删除</button></td></tr>';
-    }).join('')||'<tr><td colspan="3" class="dim">无已保存上游</td></tr>';
-    document.querySelectorAll('[data-del]').forEach(function(b){b.onclick=function(){delNet(b.getAttribute('data-del'));};});
     renderDnsStatus(d);
     var blk=d.dnsBlockedRecent||[], blkTotal=d.dnsBlockedTotal||0;
     document.getElementById('dnsBlkCard').textContent=blkTotal+' 次 / '+blk.length+' 域名';
@@ -348,7 +430,18 @@ async function refresh(){
       }).join('');
     }
     document.getElementById('blkNote').style.display=blk.length>=50?'':'none';
-  }catch(e){}finally{
+  }catch(e){
+    if(!d&&version===bridgeWriteVersion){
+      upstreamState='';
+      upstreamRetryAt=null;
+      document.getElementById('bUp').textContent='上游：状态暂不可用';
+      document.getElementById('bUp').className='badge';
+      document.getElementById('upSsid').textContent='状态暂不可用';
+      document.getElementById('upIp').textContent='';
+      setUpstreamDetail('upRetry','暂时无法读取设备状态，列表保留上次状态');
+    }
+  }finally{
+    clearTimeout(timeout);
     busy=false;
     if(refreshQueued){refreshQueued=false;refresh();}
   }
@@ -538,24 +631,29 @@ function dnsBlkDl(){
 async function addNet(){
   var ssid=document.getElementById('netSsid').value.trim(), pass=document.getElementById('netPass').value;
   var u='/api/wifi-bridge/add?ssid='+encodeURIComponent(ssid)+(pass?'&pass='+encodeURIComponent(pass):'');
-  var r=await fetch(q(u)); setMsg('netMsg',r.ok?'已添加':'添加失败',r.ok); if(r.ok){document.getElementById('netSsid').value='';document.getElementById('netPass').value='';} refresh();
+  var r=await fetch(q(u)); setMsg('netMsg',r.ok?'已添加':'添加失败',r.ok); if(r.ok){bridgeWriteVersion++;document.getElementById('netSsid').value='';document.getElementById('netPass').value='';} refresh();
 }
 async function delNet(ssid){
   if(!confirm('删除上游 '+ssid+'？'))return;
-  var r=await fetch(q('/api/wifi-bridge/delete?ssid='+encodeURIComponent(ssid))); setMsg('netMsg',r.ok?'已删除':'删除失败',r.ok); refresh();
+  var r=await fetch(q('/api/wifi-bridge/delete?ssid='+encodeURIComponent(ssid))); if(r.ok)bridgeWriteVersion++; setMsg('netMsg',r.ok?'已删除':'删除失败',r.ok); refresh();
 }
 async function scan(){
   setMsg('netMsg','扫描中…',null);
-  await fetch(q('/api/scan')); 
-  for(var i=0;i<8;i++){
-    await new Promise(function(r){setTimeout(r,1200);});
-    var t=await getText('/api/scan/result');
-    if(t.indexOf('scanning')<0){ var arr=JSON.parse(t); setMsg('netMsg',arr.length?('找到 '+arr.length+' 个网络，点击填入：'):'未找到网络',null);
-      if(arr.length){ var box=document.getElementById('netRows'); var extra=arr.map(function(x){return '<button data-pick="'+esc(x.ssid)+'">'+esc(x.ssid)+' ('+x.rssi+'dBm)</button>';}).join(''); var old=document.getElementById('scanPick'); if(!old){old=document.createElement('div');old.id='scanPick';box.parentNode.parentNode.appendChild(old);} old.innerHTML=extra; old.querySelectorAll('[data-pick]').forEach(function(b){b.onclick=function(){document.getElementById('netSsid').value=b.getAttribute('data-pick');};}); }
-      return;
+  try{
+    var r=await fetch(q('/api/scan'),{cache:'no-store'});
+    if(r.status===403)showPin();
+    if(!r.ok){setMsg('netMsg',r.status===409?'正在连接上游 Wi-Fi，请稍后再扫描':'无法启动扫描',false);return;}
+    for(var i=0;i<8;i++){
+      await new Promise(function(r){setTimeout(r,1200);});
+      var result=await getJson('/api/scan/result');
+      if(Array.isArray(result)){
+        setMsg('netMsg',result.length?('找到 '+result.length+' 个网络，点击填入：'):'未找到网络',null);
+        if(result.length){ var box=document.getElementById('netRows'); var extra=result.map(function(x){return '<button data-pick="'+esc(x.ssid)+'">'+esc(x.ssid)+' ('+x.rssi+'dBm)</button>';}).join(''); var old=document.getElementById('scanPick'); if(!old){old=document.createElement('div');old.id='scanPick';box.parentNode.parentNode.appendChild(old);} old.innerHTML=extra; old.querySelectorAll('[data-pick]').forEach(function(b){b.onclick=function(){document.getElementById('netSsid').value=b.getAttribute('data-pick');};}); }
+        return;
+      }
     }
-  }
-  setMsg('netMsg','扫描超时',false);
+    setMsg('netMsg','扫描超时',false);
+  }catch(e){setMsg('netMsg','无法读取扫描结果',false);}
 }
 async function saveFsd(){
   var en=document.getElementById('fsdEn').checked?1:0;
@@ -571,8 +669,6 @@ async function otaUpload(){
   var fd=new FormData();fd.append('firmware',f);setMsg('otaMsg','上传中…',null);
   try{var r=await fetch(q('/api/ota'),{method:'POST',body:fd});var t=await r.text();setMsg('otaMsg',t==='OK'?'上传成功，设备重启中…':'上传失败：'+t,r.ok&&t==='OK');}catch(e){setMsg('otaMsg','上传中断：'+e,false);}
 }
-async function otaCheck(){var r=await fetch(q('/api/ota/check'),{method:'POST'});setMsg('otaMsg',r.ok?'检查已开始，请稍后点“下载并安装最新版”':'检查失败（需先连接上游 Wi-Fi）',r.ok);}
-async function otaPull(){var r=await fetch(q('/api/ota/pull'),{method:'POST'});setMsg('otaMsg',r.ok?'开始下载，完成后自动重启':'下载失败（请先检查更新或连接上游 Wi-Fi）',r.ok);}
 async function logClear(){var r=await fetch(q('/api/log/clear'),{method:'POST'});setMsg('sysMsg',r.ok?'日志已清空':'失败',r.ok);}
 async function reboot(){if(!confirm('重启设备？'))return;await fetch(q('/api/reboot'));setMsg('sysMsg','重启中…',null);}
 document.getElementById('apSave').onclick=saveAp;
@@ -610,8 +706,6 @@ dnsDisableSubmit.onclick=function(){
 };
 document.getElementById('ipPolicyMode').onchange=saveIpPolicy;
 document.getElementById('otaBtn').onclick=otaUpload;
-document.getElementById('otaCheck').onclick=otaCheck;
-document.getElementById('otaPull').onclick=otaPull;
 document.getElementById('logClear').onclick=logClear;
 document.getElementById('reboot').onclick=reboot;
 document.getElementById('pinBtn').onclick=async function(){
@@ -621,6 +715,6 @@ document.getElementById('pinBtn').onclick=async function(){
   else setMsg('pinMsg',r.status===429?'尝试过多，请 10 秒后再试':'PIN 错误',false);
 };
 document.addEventListener('visibilitychange',function(){if(!document.hidden)refresh();});
-refresh();setInterval(refresh,5000);
+refresh();setInterval(refresh,5000);setInterval(tickUpstreamStatus,1000);
 </script>
 </body></html>)rawliteral";

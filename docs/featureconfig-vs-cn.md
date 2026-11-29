@@ -5,8 +5,12 @@
   `FeatureConfigs::initialize() @ 0x257bd40`
 - 文档规模:注册条目 300 / 唯一 key 297;表格可解析出 **294 条带类型行、291 个唯一 key**
   (其中 `firmware_program` 重复 3 次、`webcam_disabled` 重复 2 次)
-- 对比对象:`kFsdPayloadCnFull`(CN 全量预设,**62 字段 / 2031 B**,
-  md5 `f69da5d74c1a4bcae4a6bbdf1128c91a`)
+- 对比对象:`kFsdPayloadCnFull`(CN 全量预设,**62 字段 / 2032 B**,
+  md5 `c3b384665f0fc775b7f3ab1d34f34ca8`;`autopilot_snapshots` 默认 `false`)
+- 另有 `kFsdPayloadDefaultNav`(默认+导航增强,**46 字段 / 1499 B**,
+  md5 `5cb1261ebabca0bdbaf03e5ae2c65fa0`):默认 22 字段 +
+  本文档中的导航/地图/重规划/语音/测速类字段;不含 Monarch、快照、
+  ULC、遥测、地区覆盖等 Autopilot 扩展
 
 > 列含义:FS=FeatureSupport(0 不支持 / 1 bool / 2 数值或字符串);
 > Rst=RestartBehavior(1=需重启);Latch=FeatureSentinel 行为。

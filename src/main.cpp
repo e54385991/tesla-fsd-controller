@@ -60,14 +60,11 @@ static constexpr uint16_t kManagementPort = 80;
 static AsyncWebServer server(kManagementPort);
 
 static Preferences    prefs;
-// Not static: mod_ota.h forward-declares this with `extern` so its background
-// task can trigger a reboot after a successful pull-update.
-volatile bool         otaPendingRestart = false;
+static volatile bool  otaPendingRestart = false;
 
 // Persist restart reason to NVS so it survives ANY reboot type (sw/panic/wdt/brownout).
 // Read back in setup() → logged as "prev: <reason>". Cleared after read.
-// Not static: forward-declared in mod_ota.h so pull-update path can call it.
-void saveRestartReason(const char* tag) {
+static void saveRestartReason(const char* tag) {
     Preferences diag;
     if (diag.begin("diag", false)) {
         diag.putString("rr", tag);
@@ -553,26 +550,20 @@ void wifiBridgeForceApChannel1() {
 void wifiBridgeLog(const char* msg) {
     if (msg && msg[0]) addDiagLog(bootUptimeSeconds(), msg);
 }
-
-bool wifiBridgeOtaActive() {
-    return otaIsActive();
-}
-
 #endif
 
 // Serial-console helpers (see client_config::serviceSerial):
 void wifiBridgeSerialList() {
+    UpstreamNetworkStatus networks[MAX_UPSTREAM_NETWORKS];
+    const auto upstream = wifiBridgeGetStatus(networks);
     Serial.printf("[wifi] upstream=%d preferred=%d saved=%u\n",
-                  gWifiBridgeCfg.enabled ? 1 : 0,
-                  (int)gWifiBridgeCfg.preferredIndex,
-                  (unsigned)gWifiBridgeCfg.networkCount);
-    portENTER_CRITICAL(&gWifiBridgeMux);
-    for (uint8_t i = 0; i < gWifiBridgeCfg.networkCount; ++i) {
+                  upstream.enabled ? 1 : 0,
+                  static_cast<int>(upstream.preferredIndex),
+                  static_cast<unsigned>(upstream.networkCount));
+    for (uint8_t i = 0; i < upstream.networkCount; ++i) {
         Serial.printf("[wifi] %u: ssid=%s pass=%s\n", (unsigned)i,
-                      gWifiBridgeCfg.networks[i].ssid,
-                      gWifiBridgeCfg.networks[i].pass[0] ? "saved" : "(open)");
+                      networks[i].ssid, networks[i].hasPass ? "saved" : "(open)");
     }
-    portEXIT_CRITICAL(&gWifiBridgeMux);
 }
 
 void wifiBridgeSerialAdd(const char* args) {
@@ -596,7 +587,7 @@ void wifiBridgeSerialAdd(const char* args) {
     wifiBridgeSaveConfig();
     wifiBridgeRequestApply();
     Serial.printf("[wifi] added %s (%u saved); connecting\n",
-                  ssid.c_str(), (unsigned)gWifiBridgeCfg.networkCount);
+                  ssid.c_str(), static_cast<unsigned>(wifiBridgeGetStatus().networkCount));
 }
 
 void wifiBridgeSerialRemove(const char* ssidArg) {
@@ -609,13 +600,11 @@ void wifiBridgeSerialRemove(const char* ssidArg) {
     wifiBridgeSaveConfig();
     wifiBridgeRequestApply();
     Serial.printf("[wifi] removed %s (%u saved)\n",
-                  ssid.c_str(), (unsigned)gWifiBridgeCfg.networkCount);
+                  ssid.c_str(), static_cast<unsigned>(wifiBridgeGetStatus().networkCount));
 }
 
 void wifiBridgeSerialEnableUpstream() {
-    gWifiBridgeCfg.enabled = true;
-    gWifiBridgeCfg.consecutiveFailures = 0;
-    gWifiBridgeCfg.lastAttemptMillis = 0;
+    wifiBridgeSetEnabled(true);
     wifiBridgeSaveConfig();
     wifiBridgeRequestApply();
     Serial.println("[wifi] upstream enabled; reconnecting saved networks");
@@ -628,11 +617,10 @@ void wifiBridgeRecoverApOnly() {
     esp_wifi_get_channel(&channel, &second);
     Serial.printf("[wifi] AP ssid=%s pass=%s ip=%s ch=%u upstream=%d\n",
                   apSSID, apPass, WiFi.softAPIP().toString().c_str(),
-                  static_cast<unsigned>(channel), gWifiBridgeCfg.enabled ? 1 : 0);
-    gWifiBridgeCfg.enabled = false;
+                  static_cast<unsigned>(channel), wifiBridgeGetStatus().enabled ? 1 : 0);
+    wifiBridgeSetEnabled(false);
     wifiBridgeSaveConfig();
     wifiBridgeRequestApply();
-    wifiBridgeForceApChannel1();
     Serial.println("[wifi] upstream disabled; AP should stay visible");
 }
 
@@ -649,20 +637,23 @@ void wifiBridgePrintDiag() {
     esp_wifi_get_max_tx_power(&txPwr);
     uint32_t dnsHits = 0, dnsMisses = 0, dnsFwdOk = 0, dnsFwdTo = 0;
     gDnsFilter.getPerfStats(&dnsHits, &dnsMisses, &dnsFwdOk, &dnsFwdTo);
-    const bool staUp = WiFi.status() == WL_CONNECTED;
+    const auto upstream = wifiBridgeGetStatus();
+    const bool staUp = upstream.state == UpstreamState::Connected;
 
     Serial.printf("[wifi-diag] AP ssid=%s pass=%s ip=%s ch=%u stations=%u dhcp=%d ps=%d txPwr=%d napt=%d\n",
                   apSSID, apPass, WiFi.softAPIP().toString().c_str(),
                   static_cast<unsigned>(channel), WiFi.softAPgetStationNum(), dhcp,
                   static_cast<int>(psMode), static_cast<int>(txPwr), gNatEnabled ? 1 : 0);
-    Serial.printf("[wifi-diag] upstream=%d ssid=%s sta=%d staIP=%s rssi=%d reason=%u(%s) conn=%u disc=%u\n",
-                  gWifiBridgeCfg.enabled ? 1 : 0, wifiBridgeActiveSSID().c_str(),
+    Serial.printf("[wifi-diag] upstream=%d ssid=%s sta=%d staIP=%s rssi=%d reason=%u(%s) conn=%u disc=%u phase=%s failure=%s retryMs=%u\n",
+                  upstream.enabled ? 1 : 0, upstream.ssid,
                   WiFi.status(), staUp ? WiFi.localIP().toString().c_str() : "0.0.0.0",
                   staUp ? static_cast<int>(WiFi.RSSI()) : 0,
-                  static_cast<unsigned>(gWifiBridgeCfg.lastDisconnectReason),
-                  wifiBridgeDisconnectReasonText(gWifiBridgeCfg.lastDisconnectReason),
-                  static_cast<unsigned>(gWifiBridgeCfg.connectSuccessCount),
-                  static_cast<unsigned>(gWifiBridgeCfg.disconnectCount));
+                  static_cast<unsigned>(upstream.lastFailure.reason),
+                  wifiBridgeDisconnectReasonText(upstream.lastFailure.reason),
+                  static_cast<unsigned>(upstream.connectSuccessCount),
+                  static_cast<unsigned>(upstream.disconnectCount),
+                  wifiBridgeStateLabel(upstream.state).name, wifiBridgeFailureName(upstream.lastFailure.kind),
+                  static_cast<unsigned>(upstream.retryInMs));
     Serial.printf("[wifi-diag] dnsFilter=%d dnsEnabled=%d allow=%u block=%u ipMode=%u ipAllow=%u cache=%u/%u fwd=%u/%u rebind=%u\n",
                   gDnsFilter.started() ? 1 : 0, gDnsFilterCfg.enabled ? 1 : 0,
                   static_cast<unsigned>(wifiBridgeDnsRuleCount(gDnsFilterCfg.allowlist)),
@@ -763,6 +754,7 @@ static void setupWebServer() {
     // the full bridge, DNS, thermal and (on S3) FSD mock details.
     server.on("/api/status", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (rejectOnLowHeap(req, 12000)) return;
+        const bool staUp = WiFi.isConnected();
         char buf[320];
         snprintf(buf, sizeof(buf),
                  "{\"uptime\":%u,\"freeHeap\":%u,"
@@ -774,8 +766,8 @@ static void setupWebServer() {
                  (storedPin[0] != '\0') ? "true" : "false",
                  (strcmp(apPass, kDefaultApPass) == 0) ? "true" : "false",
                  timeSynced ? "true" : "false",
-                 (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString().c_str() : "",
-                 (WiFi.status() == WL_CONNECTED) ? "true" : "false",
+                 staUp ? WiFi.localIP().toString().c_str() : "",
+                 staUp ? "true" : "false",
                  FIRMWARE_VARIANT, FIRMWARE_VERSION);
         req->send(200, "application/json", buf);
     });
@@ -851,25 +843,25 @@ static void setupWebServer() {
     //                          in progress, or the deduplicated RSSI-sorted SSID array.
     server.on(AsyncURIMatcher::exact("/api/scan"), HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
-        if (WiFi.scanComplete() == WIFI_SCAN_RUNNING) {
-            req->send(200, "application/json", "{\"scanning\":true,\"already\":true}");
-            return;
+        switch (wifiBridgeStartScan()) {
+            case UpstreamScanResult::Started:
+                req->send(200, "application/json", "{\"scanning\":true}");
+                break;
+            case UpstreamScanResult::AlreadyRunning:
+                req->send(200, "application/json", "{\"scanning\":true,\"already\":true}");
+                break;
+            case UpstreamScanResult::Connecting:
+                req->send(409, "application/json", "{\"error\":\"upstream_connecting\"}");
+                break;
+            case UpstreamScanResult::Failed:
+                req->send(503, "application/json", "{\"error\":\"scan_failed\"}");
+                break;
         }
-        WiFi.scanDelete();
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-        // Shorter active dwell (40..120 ms/ch) cuts total off-channel sweep
-        // time by ~60%, preventing AP clients from dropping during scans.
-        WiFi.setScanActiveMinTime(40);
-#endif
-        WiFi.scanNetworks(/*async=*/true, /*hidden=*/false,
-                          /*passive=*/false, /*max_ms_per_chan=*/120,
-                          /*channel=*/0);
-        req->send(200, "application/json", "{\"scanning\":true}");
     });
 
     server.on("/api/scan/result", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
-        int n = WiFi.scanComplete();
+        const int n = wifiBridgeScanResult();
         if (n == WIFI_SCAN_RUNNING) {
             req->send(200, "application/json", "{\"scanning\":true}");
             return;
@@ -1064,43 +1056,6 @@ static void setupWebServer() {
         }
     );
 
-    // ── Online OTA (pull from GitHub Releases) ──
-    server.on("/api/ota/check", HTTP_POST, [](AsyncWebServerRequest* req) {
-        if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
-        if (!otaStartCheck()) { req->send(409, "text/plain", "BUSY"); return; }
-        req->send(200, "application/json", "{\"ok\":true}");
-    });
-
-    server.on("/api/ota/pull", HTTP_POST, [](AsyncWebServerRequest* req) {
-        if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
-        String url = req->hasParam("url", true) ? req->getParam("url", true)->value()
-                   : String(otaLatestUrl());
-        if (url.length() == 0 || !url.startsWith("https://")) {
-            req->send(400, "text/plain", "BAD_URL");
-            return;
-        }
-        if (!otaStartPull(url.c_str())) { req->send(409, "text/plain", "BUSY"); return; }
-        req->send(200, "application/json", "{\"ok\":true}");
-    });
-
-    server.on("/api/ota/status", HTTP_GET, [](AsyncWebServerRequest* req) {
-        if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
-        char buf[640];
-        otaStatusJson(buf, sizeof(buf));
-        req->send(200, "application/json", buf);
-    });
-
-    server.on("/api/ota/notes", HTTP_GET, [](AsyncWebServerRequest* req) {
-        if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
-        constexpr size_t kCap = 6144;
-        char* buf = (char*)malloc(kCap);
-        if (!buf) { req->send(500, "application/json", "{\"error\":\"oom\"}"); return; }
-        otaNotesJson(buf, kCap);
-        String body(buf);
-        free(buf);
-        req->send(200, "application/json", body);
-    });
-
     server.on("/api/ota/partinfo", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
         char buf[320];
@@ -1125,9 +1080,12 @@ static void setupWebServer() {
     // ── WiFi bridge + DNS filter API ──────────────────────────────────────────
     server.on("/api/wifi-bridge/status", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
-        bool upConnected = WiFi.status() == WL_CONNECTED;
-        int32_t upRSSI = upConnected ? WiFi.RSSI() : 0;
-        String upIP = upConnected ? WiFi.localIP().toString() : String();
+        UpstreamNetworkStatus networks[MAX_UPSTREAM_NETWORKS];
+        const auto upstream = wifiBridgeGetStatus(networks);
+        const auto upstreamLabel = wifiBridgeStateLabel(upstream.state);
+        const bool upConnected = upstream.state == UpstreamState::Connected;
+        const int32_t upRSSI = upConnected ? WiFi.RSSI() : 0;
+        const String upIP = upConnected ? WiFi.localIP().toString() : String();
 
         // Stream directly into AsyncResponseStream to avoid building an ~8-10 KB
         // String and duplicating it inside req->send(), cutting peak transient
@@ -1144,39 +1102,43 @@ static void setupWebServer() {
         resp->print(",\"apStations\":"); resp->print(WiFi.softAPgetStationNum());
         resp->print(",\"channel\":"); resp->print(static_cast<unsigned>(apChannel));
         resp->print(",\"uptime\":"); resp->print(static_cast<unsigned>(bootUptimeSeconds()));
-        resp->print(",\"upstreamEnable\":"); resp->print(gWifiBridgeCfg.enabled ? "true" : "false");
+        resp->print(",\"upstreamEnable\":"); resp->print(upstream.enabled ? "true" : "false");
         resp->print(",\"upstreamConnected\":"); resp->print(upConnected ? "true" : "false");
         resp->print(",\"upstreamRSSI\":");
         if (upConnected) resp->print(upRSSI); else resp->print("null");
-        String activeSsid = wifiBridgeActiveSSID();
-        resp->print(",\"upstreamSSID\":\""); writeJsonEscaped(*resp, activeSsid.c_str()); resp->print("\"");
+        resp->print(",\"upstreamSSID\":\""); writeJsonEscaped(*resp, upstream.ssid); resp->print("\"");
         resp->print(",\"upstreamIP\":\""); writeJsonEscaped(*resp, upIP.c_str()); resp->print("\"");
-        resp->print(",\"upstreamStatus\":\""); writeJsonEscaped(*resp, wifiBridgeUpstreamStatusText()); resp->print("\"");
+        resp->print(",\"upstreamStatus\":\""); resp->print(upstreamLabel.text); resp->print("\"");
+        resp->print(",\"upstreamState\":\""); resp->print(upstreamLabel.name); resp->print("\"");
         resp->print(",\"upstreamSignal\":\"");
         if (upConnected) writeJsonEscaped(*resp, wifiBridgeSignalText(upRSSI));
         resp->print("\"");
-        resp->print(",\"upstreamLastReason\":"); resp->print(static_cast<unsigned>(gWifiBridgeCfg.lastDisconnectReason));
-        resp->print(",\"upstreamLastReasonText\":\""); resp->print(wifiBridgeDisconnectReasonText(gWifiBridgeCfg.lastDisconnectReason)); resp->print("\"");
-        resp->print(",\"upstreamDisconnects\":"); resp->print(static_cast<unsigned>(gWifiBridgeCfg.disconnectCount));
-
-        SavedUpstreamNetwork snap[MAX_UPSTREAM_NETWORKS];
-        uint8_t snapCount = 0;
-        portENTER_CRITICAL(&gWifiBridgeMux);
-        snapCount = gWifiBridgeCfg.networkCount;
-        for (uint8_t i = 0; i < snapCount && i < MAX_UPSTREAM_NETWORKS; ++i) {
-            snap[i] = gWifiBridgeCfg.networks[i];
+        resp->print(",\"upstreamLastReason\":"); resp->print(static_cast<unsigned>(upstream.lastFailure.reason));
+        resp->print(",\"upstreamLastReasonText\":\""); resp->print(wifiBridgeDisconnectReasonText(upstream.lastFailure.reason)); resp->print("\"");
+        resp->print(",\"upstreamDisconnects\":"); resp->print(static_cast<unsigned>(upstream.disconnectCount));
+        resp->print(",\"upstreamFailure\":");
+        if (upstream.lastFailure.kind == UpstreamFailure::None) {
+            resp->print("null");
+        } else {
+            resp->print("{\"code\":\""); resp->print(wifiBridgeFailureName(upstream.lastFailure.kind));
+            resp->print("\",\"ssid\":\""); writeJsonEscaped(*resp, upstream.lastFailure.ssid);
+            resp->print("\"}");
         }
-        portEXIT_CRITICAL(&gWifiBridgeMux);
+        resp->print(",\"upstreamRetryInMs\":");
+        if (upstream.state == UpstreamState::RetryWait) resp->print(upstream.retryInMs);
+        else resp->print("null");
+        resp->print(",\"upstreamRetrySSID\":\""); writeJsonEscaped(*resp, upstream.retrySsid); resp->print("\"");
 
-        resp->print(",\"upstreamSavedCount\":"); resp->print(static_cast<unsigned>(snapCount));
+        resp->print(",\"upstreamSavedCount\":"); resp->print(static_cast<unsigned>(upstream.networkCount));
         resp->print(",\"upstreamNetworks\":[");
-        String connectedSSID = wifiBridgeConnectedSSID();
-        for (uint8_t i = 0; i < snapCount; ++i) {
+        for (uint8_t i = 0; i < upstream.networkCount; ++i) {
             if (i > 0) resp->print(",");
-            resp->print("{\"ssid\":\""); writeJsonEscaped(*resp, snap[i].ssid);
-            resp->print("\",\"hasPass\":"); resp->print(snap[i].pass[0] != '\0' ? "true" : "false");
-            resp->print(",\"connected\":"); resp->print(connectedSSID.equals(snap[i].ssid) ? "true" : "false");
-            resp->print(",\"active\":"); resp->print(activeSsid.equals(snap[i].ssid) ? "true" : "false");
+            const auto& network = networks[i];
+            const bool active = strcmp(upstream.ssid, network.ssid) == 0;
+            resp->print("{\"ssid\":\""); writeJsonEscaped(*resp, network.ssid);
+            resp->print("\",\"hasPass\":"); resp->print(network.hasPass ? "true" : "false");
+            resp->print(",\"connected\":"); resp->print(upConnected && active ? "true" : "false");
+            resp->print(",\"active\":"); resp->print(active ? "true" : "false");
             resp->print("}");
         }
         resp->print("]");
@@ -1266,67 +1228,62 @@ static void setupWebServer() {
 
     server.on("/api/wifi-bridge/set", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
-        String allowVal, blockVal;
-        bool hasAllow = false, hasBlock = false;
-        bool resetAllow = false, resetBlock = false;
-        if (req->hasParam("dnsReset")) {
-            String reset = req->getParam("dnsReset")->value();
+        String allowInput, blockInput;
+        const char* allowRules = nullptr;
+        const char* blockRules = nullptr;
+        const auto* resetParam = req->getParam("dnsReset");
+        if (resetParam) {
+            String reset = resetParam->value();
             reset.trim();
             reset.toLowerCase();
             if (reset == "allow" || reset == "whitelist") {
-                resetAllow = true;
+                allowRules = kTeslaMinAllowV10;
             } else if (reset == "block" || reset == "blacklist") {
-                resetBlock = true;
+                blockRules = kTeslaMinBlockV8;
             } else if (reset == "all" || reset == "both" || reset == "default") {
-                resetAllow = true;
-                resetBlock = true;
+                allowRules = kTeslaMinAllowV10;
+                blockRules = kTeslaMinBlockV8;
             } else {
                 req->send(400, "text/plain", "invalid dnsReset");
                 return;
             }
-            if (resetAllow) { allowVal = kTeslaMinAllowV9; hasAllow = true; }
-            if (resetBlock) { blockVal = kTeslaMinBlockV7; hasBlock = true; }
         }
-        if (req->hasParam("dnsAllow")) {
-            allowVal = req->getParam("dnsAllow")->value(); allowVal.trim();
-            if (allowVal.length() >= (int)sizeof(gDnsFilterCfg.allowlist)) {
+        const auto* allowParam = req->getParam("dnsAllow");
+        if (allowParam) {
+            allowInput = allowParam->value();
+            allowInput.trim();
+            if (allowInput.length() >= sizeof(gDnsFilterCfg.allowlist)) {
                 req->send(413, "text/plain", "dnsAllow too long"); return;
             }
-            hasAllow = true;
+            allowRules = allowInput.c_str();
         }
-        if (req->hasParam("dnsBlock")) {
-            blockVal = req->getParam("dnsBlock")->value(); blockVal.trim();
-            if (blockVal.length() >= (int)sizeof(gDnsFilterCfg.blocklist)) {
+        const auto* blockParam = req->getParam("dnsBlock");
+        if (blockParam) {
+            blockInput = blockParam->value();
+            blockInput.trim();
+            if (blockInput.length() >= sizeof(gDnsFilterCfg.blocklist)) {
                 req->send(413, "text/plain", "dnsBlock too long"); return;
             }
-            hasBlock = true;
+            blockRules = blockInput.c_str();
         }
 
         bool changed = false, wifiChanged = false;
         if (req->hasParam("upstreamEnable")) {
-            gWifiBridgeCfg.enabled = req->getParam("upstreamEnable")->value().toInt() != 0;
+            wifiBridgeSetEnabled(req->getParam("upstreamEnable")->value().toInt() != 0);
             changed = true; wifiChanged = true;
         }
+        const auto* enableParam = req->getParam("dnsEnable");
+        const bool hasDnsEnable = resetParam || enableParam;
+        if (hasDnsEnable || allowParam || blockParam) {
+            const bool nextEnabled = resetParam || (enableParam && enableParam->value().toInt() != 0);
 #ifdef WIFI_BRIDGE_STRICT_ALLOWLIST
-        if (req->hasParam("dnsEnable") || req->hasParam("dnsReset") || hasAllow || hasBlock) {
-            const bool enabled = (req->hasParam("dnsReset") || req->hasParam("dnsEnable")) ?
-                (req->hasParam("dnsReset") || req->getParam("dnsEnable")->value().toInt() != 0) :
-                gDnsFilterCfg.enabled;
-            dnsStrictUpdateRules(gDnsFilterCfg, enabled, hasAllow ? allowVal.c_str() : nullptr,
-                                 hasBlock ? blockVal.c_str() : nullptr);
-            changed = true;
-        }
+            dnsStrictUpdateRules(gDnsFilterCfg, hasDnsEnable ? nextEnabled : gDnsFilterCfg.enabled,
+                                 allowRules, blockRules);
 #else
-        const bool hasDnsEnable = req->hasParam("dnsReset") || req->hasParam("dnsEnable");
-        if (hasDnsEnable || hasAllow || hasBlock) {
-            const bool nextEnabled = req->hasParam("dnsReset") ||
-                (req->hasParam("dnsEnable") && req->getParam("dnsEnable")->value().toInt() != 0);
-            dnsFilterUpdateConfig(gDnsFilterCfg, hasDnsEnable, nextEnabled,
-                                  hasAllow ? allowVal.c_str() : nullptr,
-                                  hasBlock ? blockVal.c_str() : nullptr);
+            dnsFilterUpdateConfig(gDnsFilterCfg, hasDnsEnable, nextEnabled, allowRules, blockRules);
+#endif
             changed = true;
         }
-#endif
         if (req->hasParam("ipPolicyMode")) {
             const int m = req->getParam("ipPolicyMode")->value().toInt();
             dnsIpPolicySetMode((m >= 0 && m <= 2) ? static_cast<uint8_t>(m) : 0u);
@@ -1351,7 +1308,10 @@ static void setupWebServer() {
         if (ssid.isEmpty() || ssid.length() > 32 || pass.length() > 63) {
             req->send(400, "text/plain", "invalid length"); return;
         }
-        if (wifiBridgeFindNetwork(ssid) < 0 && gWifiBridgeCfg.networkCount >= MAX_UPSTREAM_NETWORKS) {
+        portENTER_CRITICAL(&gWifiBridgeMux);
+        const bool full = gWifiBridgeCfg.networkCount >= MAX_UPSTREAM_NETWORKS && wifiBridgeFindNetwork(ssid) < 0;
+        portEXIT_CRITICAL(&gWifiBridgeMux);
+        if (full) {
             req->send(400, "text/plain", "limit reached"); return;
         }
         bool overwritePass = req->hasParam("pass");
@@ -1412,8 +1372,7 @@ static void setupWebServer() {
     // ── Self-service client config (served on the 10010 management port) ──────
     server.on(AsyncURIMatcher::exact("/client-config"), HTTP_GET, [](AsyncWebServerRequest* req) {
         if (rejectOnLowHeap(req)) return;
-        String html(client_config::dashboardHtml());
-        auto* response = req->beginResponse(200, "text/html; charset=utf-8", html);
+        auto* response = req->beginResponse(200, "text/html; charset=utf-8", client_config::dashboardHtml());
         response->addHeader("Cache-Control", "no-store");
         response->addHeader("Content-Security-Policy",
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
@@ -1681,7 +1640,7 @@ void setup() {
         [](void*) {
             for (;;) {
                 if (gDnsFilter.waitForRequest(50)) {
-                    const bool up = WiFi.status() == WL_CONNECTED;
+                    const bool up = WiFi.isConnected();
                     for (int burst = 0; burst < 16; ++burst) {
                         if (!gDnsFilter.processNextRequest(gDnsFilterCfg, up)) break;
                     }
@@ -1743,30 +1702,28 @@ void loop() {
         ESP.restart();
     }
 
-    if (!otaIsActive()) {
-        serviceThermalStatus();
+    serviceThermalStatus();
 
-        // Sync Wi-Fi PS mode and TX power with thermal state.
-        static wifi_ps_type_t sPsMode = WIFI_PS_NONE;
-        static int8_t sTxPower = 80;  // 80 × 0.25 dBm = 20 dBm
-        const bool throttled = thermalThrottleActive();
-        wifi_ps_type_t desiredPs = throttled ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE;
-        if (desiredPs != sPsMode) {
-            WiFi.setSleep(desiredPs);
-            sPsMode = desiredPs;
-        }
-        int8_t desiredTxPwr = throttled ? 68 : 80;
-        if (desiredTxPwr != sTxPower) {
-            if (esp_wifi_set_max_tx_power(desiredTxPwr) == ESP_OK) {
-                sTxPower = desiredTxPwr;
-            }
-        }
-        serviceUpstreamWiFi(apSSID);
-#ifndef WIFI_BRIDGE_STRICT_ALLOWLIST
-        dnsIpPolicyServiceConfig(gDnsFilterCfg, WiFi.status() == WL_CONNECTED);
-#endif
-        syncNATState();
+    // Sync Wi-Fi PS mode and TX power with thermal state.
+    static wifi_ps_type_t sPsMode = WIFI_PS_NONE;
+    static int8_t sTxPower = 80;  // 80 × 0.25 dBm = 20 dBm
+    const bool throttled = thermalThrottleActive();
+    wifi_ps_type_t desiredPs = throttled ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE;
+    if (desiredPs != sPsMode) {
+        WiFi.setSleep(desiredPs);
+        sPsMode = desiredPs;
     }
+    int8_t desiredTxPwr = throttled ? 68 : 80;
+    if (desiredTxPwr != sTxPower) {
+        if (esp_wifi_set_max_tx_power(desiredTxPwr) == ESP_OK) {
+            sTxPower = desiredTxPwr;
+        }
+    }
+    serviceUpstreamWiFi();
+#ifndef WIFI_BRIDGE_STRICT_ALLOWLIST
+    dnsIpPolicyServiceConfig(gDnsFilterCfg, WiFi.isConnected());
+#endif
+    syncNATState();
 
     // Flush new RAM log entries to SPIFFS every 3 s (Core 0 only).
     static uint32_t lastFlushMs = 0;

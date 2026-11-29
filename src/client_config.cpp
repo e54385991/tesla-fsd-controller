@@ -35,7 +35,6 @@ extern void wifiBridgeSerialAdd(const char* args);
 extern void wifiBridgeSerialRemove(const char* ssid);
 extern void wifiBridgeSerialEnableUpstream();
 extern void wifiBridgeLog(const char* msg);
-extern bool wifiBridgeOtaActive();
 #endif
 
 namespace client_config {
@@ -635,7 +634,7 @@ void serviceListeners() {
         return;
     }
 
-    if (wifiBridgeOtaActive() || !fsd_mock::enabled()) return;
+    if (!fsd_mock::enabled()) return;
 
     // 3) Missing-listener automatic retry with backoff (5s -> 15s -> 30s).
     if (!fsdServer || !mothershipServer) {
@@ -1291,6 +1290,7 @@ void serviceSerial() {
                                   mothershipHttpStarted() ? 1 : 0,
                                   static_cast<unsigned>(ESP.getFreeHeap()));
                 } else if (strcmp(command, "fsd-default") == 0 ||
+                           strcmp(command, "fsd-nav") == 0 ||
                            strcmp(command, "fsd-16f") == 0 ||
                            strcmp(command, "fsd-2031") == 0 ||
                            strcmp(command, "fsd-1990") == 0 ||
@@ -1298,10 +1298,11 @@ void serviceSerial() {
                            strcmp(command, "fsd-1466") == 0 ||
                            strcmp(command, "fsd-282b") == 0) {
                     const char* preset = strcmp(command, "fsd-default") == 0 ? "default" :
-                        (strcmp(command, "fsd-16f") == 0 ? "16f" :
-                         ((strcmp(command, "fsd-2031") == 0 || strcmp(command, "fsd-1990") == 0 ||
-                           strcmp(command, "fsd-2020") == 0) ? "2031" :
-                          (strcmp(command, "fsd-1466") == 0 ? "1466" : "282b")));
+                        (strcmp(command, "fsd-nav") == 0 ? "defaultnav" :
+                         (strcmp(command, "fsd-16f") == 0 ? "16f" :
+                          ((strcmp(command, "fsd-2031") == 0 || strcmp(command, "fsd-1990") == 0 ||
+                            strcmp(command, "fsd-2020") == 0) ? "2031" :
+                           (strcmp(command, "fsd-1466") == 0 ? "1466" : "282b"))));
                     char error[48] = {};
                     const bool ok = fsd_mock::loadPreset(preset, error, sizeof(error));
                     Serial.printf("fsd preset %s: %s (%u B, md5 %s)\n", preset,

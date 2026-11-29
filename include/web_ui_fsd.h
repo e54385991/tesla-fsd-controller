@@ -108,11 +108,12 @@ textarea{height:300px;resize:vertical}
       <button class="btn green" id="saveBtn">保存并下发</button>
       <button class="btn" id="defaultBtn">恢复默认（22 字段）</button>
       <button class="btn" data-preset="default">默认 654B</button>
+      <button class="btn" data-preset="defaultnav">默认+导航增强 1499B</button>
       <button class="btn" data-preset="windows">PC 602B</button>
       <button class="btn" data-preset="16f">16 字段 476B</button>
       <button class="btn" data-preset="282b">官方 282B</button>
-      <button class="btn" data-preset="2031">CN 全量 2031B</button>
-      <button class="btn" data-preset="1466">CN 旧版 1466B</button>
+      <button class="btn" data-preset="2031">CN 全量 2032B</button>
+      <button class="btn" data-preset="1466">CN 旧版 1467B</button>
       <button class="btn" id="rawBtn">原始 JSON</button>
       <button class="btn" id="reloadBtn">重新读取</button>
     </div>

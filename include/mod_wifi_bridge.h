@@ -1,6 +1,6 @@
 #pragma once
 // ── WiFi bridge module ────────────────────────────────────────────────────────
-// Manages up to 10 saved upstream networks, auto-reconnect, RSSI-ordered
+// Manages up to 10 saved upstream networks, auto-reconnect, round-robin
 // selection, NAPT (Network Address Port Translation) between AP clients and
 // STA upstream, and one-shot scan results for the web UI.
 //
@@ -38,9 +38,8 @@ static constexpr uint32_t UPSTREAM_FAST_RETRY_DELAY_MS = 2000;
 static constexpr uint8_t  MAX_UPSTREAM_NETWORKS = 10;
 
 // Exponential-backoff schedule for repeated upstream connect failures.
-// Indexed by consecutiveFailures count; clamped to last entry.
-// Note: WiFi.setAutoReconnect(false) MUST be set in bridge builds so Arduino's
-// STA_DISCONNECTED handler does not bypass this schedule with tight retry loops.
+// Indexed by consecutiveFailures - 1 and clamped to the last entry.
+// Keep Arduino automatic reconnection disabled so the bridge owns the delays.
 // Reset to 0 on successful connect or when the user re-saves the network list.
 static constexpr uint32_t kUpstreamBackoffMs[] = {
     3000, 8000, 15000, 30000, 60000, 120000, 300000
@@ -54,30 +53,69 @@ struct SavedUpstreamNetwork {
     uint8_t lastChannel = 0;  // RAM-only last connected channel hint (1..13, 0=any)
 };
 
+enum class UpstreamState : uint8_t {
+    Idle, Connecting, ObtainingIp, Connected, RetryWait, ThermalPaused,
+    Disabled, NoNetworks, WaitingForScan,
+};
+
+enum class UpstreamFailure : uint8_t {
+    None, Disconnect, StartFailed, ConnectTimeout, DhcpTimeout, LinkLost, IpLost,
+};
+
+enum class UpstreamScan : uint8_t { Idle, Starting, Running };
+enum class UpstreamScanResult : uint8_t { Started, AlreadyRunning, Connecting, Failed };
+
+struct UpstreamFailureInfo {
+    UpstreamFailure kind = UpstreamFailure::None;
+    uint8_t reason = 0;
+    char ssid[33] = {};
+};
+
 struct UpstreamWiFiConfig {
     bool                 enabled                = false;
     SavedUpstreamNetwork networks[MAX_UPSTREAM_NETWORKS];
     uint8_t              networkCount           = 0;
     int8_t               activeIndex            = -1;
     uint8_t              nextTryIndex           = 0;
-    volatile bool        applyRequested         = false;
-    uint32_t             lastAttemptMillis      = 0;
+    bool                 applyRequested         = false;
     uint32_t             connectStartMillis     = 0;
     uint32_t             nextRetryMillis        = 0;
     uint32_t             lastConnectedSyncMillis = 0;
     uint8_t              consecutiveFailures    = 0;
     int8_t               preferredIndex         = -1;  // last network that connected; tried first after apply/boot
-    bool                 connecting             = false;
-    bool                 wasConnected           = false;
+    UpstreamState        state                  = UpstreamState::Disabled;
+    UpstreamScan         scan                   = UpstreamScan::Idle;
     bool                 fastRetryPending       = false;
-    bool                 usedChannelHint        = false;
-    volatile bool        pendingDisconnectEvent = false;
-    volatile bool        pendingGotIpEvent      = false;
-    volatile uint8_t     lastDisconnectReason   = 0;
-    volatile uint32_t    connectSuccessCount    = 0;
-    volatile uint32_t    disconnectCount        = 0;
-    volatile uint32_t    apClientJoinCount      = 0;
-    volatile uint32_t    apClientLeaveCount     = 0;
+    bool                 pendingDisconnectEvent = false;
+    uint8_t              pendingDisconnectReason = 0;
+    UpstreamFailureInfo  lastFailure;
+    uint32_t             connectSuccessCount    = 0;
+    uint32_t             disconnectCount        = 0;
+    uint32_t             apClientJoinCount      = 0;
+    uint32_t             apClientLeaveCount     = 0;
+};
+
+struct UpstreamNetworkStatus {
+    char ssid[33];
+    bool hasPass;
+};
+
+struct UpstreamStatus {
+    UpstreamState state = UpstreamState::Disabled;
+    bool enabled = false;
+    uint8_t networkCount = 0;
+    int8_t preferredIndex = -1;
+    char ssid[33] = {};
+    char retrySsid[33] = {};
+    uint32_t retryInMs = 0;
+    UpstreamFailureInfo lastFailure;
+    uint32_t connectSuccessCount = 0;
+    uint32_t disconnectCount = 0;
+};
+
+struct UpstreamStateLabel {
+    const char* name;
+    const char* text;
 };
 
 static UpstreamWiFiConfig gWifiBridgeCfg;
@@ -85,11 +123,8 @@ static bool               gNatEnabled = false;
 static DNSWhitelistServer gDnsFilter;
 static DNSFilterConfig    gDnsFilterCfg;
 
-// Guards gWifiBridgeCfg.networks[], networkCount, activeIndex, nextTryIndex.
-// HTTP handler task (add/remove/status JSON enumeration) races the Core-1 loop
-// task (serviceUpstreamWiFi → WiFi.begin). Short critical sections only —
-// WiFi.begin() must be called OUTSIDE the mux (blocking), so copy ssid/pass
-// to locals inside the mux, release, then call WiFi.begin.
+// Shared by the Arduino loop, Wi-Fi event callback and management API.
+// Keep Wi-Fi driver calls, NVS and response serialization outside the mux.
 static portMUX_TYPE gWifiBridgeMux = portMUX_INITIALIZER_UNLOCKED;
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
@@ -214,6 +249,7 @@ static inline bool wifiBridgeRemoveNetwork(const String& ssidInput) {
             prefChanged = true;
             newPref = gWifiBridgeCfg.preferredIndex;
         }
+        if (gWifiBridgeCfg.nextTryIndex > index) --gWifiBridgeCfg.nextTryIndex;
         if (gWifiBridgeCfg.nextTryIndex >= gWifiBridgeCfg.networkCount) {
             gWifiBridgeCfg.nextTryIndex = 0;
         }
@@ -229,18 +265,17 @@ static inline bool wifiBridgeRemoveNetwork(const String& ssidInput) {
     return true;
 }
 
-static inline bool wifiBridgeHasCredentials() { return gWifiBridgeCfg.networkCount > 0; }
-
-static inline String wifiBridgeConnectedSSID() {
-    return WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String();
+// Call with gWifiBridgeMux held.
+static inline bool wifiBridgeValidNetworkIndex(int index) {
+    return index >= 0 && index < gWifiBridgeCfg.networkCount;
 }
 
-static inline String wifiBridgeActiveSSID() {
-    if (WiFi.status() == WL_CONNECTED) return WiFi.SSID();
-    if (gWifiBridgeCfg.activeIndex >= 0 && gWifiBridgeCfg.activeIndex < gWifiBridgeCfg.networkCount) {
-        return String(gWifiBridgeCfg.networks[gWifiBridgeCfg.activeIndex].ssid);
-    }
-    return String();
+static inline bool wifiBridgeIsConnecting(UpstreamState state) {
+    return state == UpstreamState::Connecting || state == UpstreamState::ObtainingIp;
+}
+
+static inline bool wifiBridgeIsInactive(UpstreamState state) {
+    return state == UpstreamState::Disabled || state == UpstreamState::NoNetworks;
 }
 
 static inline bool wifiBridgeIsTransientDisconnect(uint8_t reason) {
@@ -264,6 +299,7 @@ static inline bool wifiBridgeIsTransientDisconnect(uint8_t reason) {
 static inline const char* wifiBridgeDisconnectReasonText(uint8_t reason) {
     switch (reason) {
         case 0:                                     return "none";
+        case WIFI_REASON_AUTH_EXPIRE:               return "auth_expire";
 #if defined(ESP_IDF_VERSION_MAJOR) && ESP_IDF_VERSION_MAJOR >= 6
         case WIFI_REASON_DISASSOC_DUE_TO_INACTIVITY:return "assoc_expire";
 #else
@@ -280,58 +316,66 @@ static inline const char* wifiBridgeDisconnectReasonText(uint8_t reason) {
         case WIFI_REASON_CONNECTION_FAIL:           return "connection_fail";
         case WIFI_REASON_AP_TSF_RESET:              return "ap_tsf_reset";
         case WIFI_REASON_ROAMING:                   return "roaming";
+#if defined(ESP_IDF_VERSION_MAJOR) && ESP_IDF_VERSION_MAJOR >= 6
+        case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+        case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+                                                    return "security_mismatch";
+        case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
+                                                    return "signal_too_weak";
+#endif
         default:                                    return "other";
     }
 }
 
-static inline uint32_t wifiBridgeComputeBackoffMs(uint8_t consecutiveFailures,
+static inline uint32_t wifiBridgeComputeBackoffMs(uint8_t failureIndex,
                                                   bool hasApStations,
                                                   bool thermalThrottled) {
-    uint8_t step = consecutiveFailures;
-    if (step >= kUpstreamBackoffSteps) step = kUpstreamBackoffSteps - 1;
-    uint32_t delayMs = kUpstreamBackoffMs[step];
-    if (thermalThrottled && delayMs < UPSTREAM_RETRY_THROTTLED_MS) {
-        delayMs = UPSTREAM_RETRY_THROTTLED_MS;
-    }
-    // In APSTA mode every STA scan/begin can briefly disturb the AP. Once at
-    // least one upstream attempt has failed while a phone/car is connected to
-    // the AP, back off to >=60 s so the AP stays rock-solid.
-    if (hasApStations && consecutiveFailures > 0 && delayMs < UPSTREAM_RETRY_THROTTLED_MS) {
-        delayMs = UPSTREAM_RETRY_THROTTLED_MS;
+    const uint8_t step = failureIndex < kUpstreamBackoffSteps ? failureIndex : kUpstreamBackoffSteps - 1;
+    const uint32_t delayMs = kUpstreamBackoffMs[step];
+    // After the second consecutive failure, limit off-channel time when the AP has clients.
+    if ((thermalThrottled || (hasApStations && failureIndex > 0)) && delayMs < UPSTREAM_RETRY_THROTTLED_MS) {
+        return UPSTREAM_RETRY_THROTTLED_MS;
     }
     return delayMs;
 }
 
 static inline void wifiBridgeOnEvent(arduino_event_t* ev) {
     if (!ev) return;
+    portENTER_CRITICAL(&gWifiBridgeMux);
     switch (ev->event_id) {
-        case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-            gWifiBridgeCfg.pendingGotIpEvent = true;
-            gWifiBridgeCfg.pendingDisconnectEvent = false;
-            gWifiBridgeCfg.lastDisconnectReason = 0;
-            gWifiBridgeCfg.connectSuccessCount = gWifiBridgeCfg.connectSuccessCount + 1;
-            break;
         case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
-            const uint8_t reason = ev->event_info.wifi_sta_disconnected.reason;
-            // Voluntary disconnect (our own WiFi.disconnect()) emits ASSOC_LEAVE.
-            // Ignore it while starting a fresh connection so we don't abort ourselves.
-            if (reason == WIFI_REASON_ASSOC_LEAVE && gWifiBridgeCfg.connecting) {
-                break;
-            }
-            gWifiBridgeCfg.lastDisconnectReason = reason;
-            gWifiBridgeCfg.disconnectCount = gWifiBridgeCfg.disconnectCount + 1;
+            const UpstreamState state = gWifiBridgeCfg.state;
+            const auto& event = ev->event_info.wifi_sta_disconnected;
+            const bool connecting = wifiBridgeIsConnecting(state);
+            // The driver can report either code when we cancel a connection.
+            const bool localLeave = state == UpstreamState::Connecting &&
+                (event.reason == WIFI_REASON_ASSOC_LEAVE || event.reason == WIFI_REASON_STA_LEAVING);
+            if (gWifiBridgeCfg.applyRequested || !gWifiBridgeCfg.enabled ||
+                (!connecting && state != UpstreamState::Connected) ||
+                localLeave || gWifiBridgeCfg.pendingDisconnectEvent) break;
+
+            const int index = gWifiBridgeCfg.activeIndex;
+            if (!wifiBridgeValidNetworkIndex(index)) break;
+            const char* ssid = gWifiBridgeCfg.networks[index].ssid;
+            if (event.ssid_len != 0 && (event.ssid_len != strlen(ssid) ||
+                memcmp(ssid, event.ssid, event.ssid_len) != 0)) break;
+
+            // Only the current attempt/link can report a failure. A late
+            // disconnect after cancellation must leave its retry deadline alone.
+            gWifiBridgeCfg.pendingDisconnectReason = event.reason;
             gWifiBridgeCfg.pendingDisconnectEvent = true;
             break;
         }
         case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
-            gWifiBridgeCfg.apClientJoinCount = gWifiBridgeCfg.apClientJoinCount + 1;
+            ++gWifiBridgeCfg.apClientJoinCount;
             break;
         case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED:
-            gWifiBridgeCfg.apClientLeaveCount = gWifiBridgeCfg.apClientLeaveCount + 1;
+            ++gWifiBridgeCfg.apClientLeaveCount;
             break;
         default:
             break;
     }
+    portEXIT_CRITICAL(&gWifiBridgeMux);
 }
 
 static inline void wifiBridgeRegisterEvents() {
@@ -341,275 +385,288 @@ static inline void wifiBridgeRegisterEvents() {
     WiFi.onEvent(wifiBridgeOnEvent);
 }
 
-static inline int wifiBridgeSelectNextNetworkIndex(const char* /*apSsid*/) {
-    if (!wifiBridgeHasCredentials()) return -1;
-
-    // Do NOT scan on every reconnect retry: a full-channel scan in APSTA mode
-    // briefly drops the AP's beacon, kicking the phone off Wi-Fi.
-    // Round-robin through saved networks instead.
-    if (gWifiBridgeCfg.nextTryIndex >= gWifiBridgeCfg.networkCount) {
-        gWifiBridgeCfg.nextTryIndex = 0;
+static inline UpstreamScanResult wifiBridgeStartScan() {
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    if (gWifiBridgeCfg.scan != UpstreamScan::Idle) {
+        portEXIT_CRITICAL(&gWifiBridgeMux);
+        return UpstreamScanResult::AlreadyRunning;
     }
-    int selectedIndex = gWifiBridgeCfg.nextTryIndex;
-    gWifiBridgeCfg.nextTryIndex = (gWifiBridgeCfg.nextTryIndex + 1) % gWifiBridgeCfg.networkCount;
-    return selectedIndex;
+    if (wifiBridgeIsConnecting(gWifiBridgeCfg.state)) {
+        portEXIT_CRITICAL(&gWifiBridgeMux);
+        return UpstreamScanResult::Connecting;
+    }
+    gWifiBridgeCfg.scan = UpstreamScan::Starting;
+    portEXIT_CRITICAL(&gWifiBridgeMux);
+
+    // Shorter off-channel dwell keeps the local AP responsive during the scan.
+    WiFi.setScanActiveMinTime(40);
+    const bool started = WiFi.scanNetworks(true, false, false, 120, 0) == WIFI_SCAN_RUNNING;
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    gWifiBridgeCfg.scan = started ? UpstreamScan::Running : UpstreamScan::Idle;
+    portEXIT_CRITICAL(&gWifiBridgeMux);
+    return started ? UpstreamScanResult::Started : UpstreamScanResult::Failed;
 }
 
-static inline void wifiBridgeStartConnect(const char* apSsid, bool useChannelHint = true) {
-    if (!gWifiBridgeCfg.enabled || !wifiBridgeHasCredentials()) return;
-
-    // Copy ssid/pass/channel under mux; WiFi.begin blocks and must not hold a portMUX.
-    char ssid[33] = {};
-    char pass[65] = {};
-    uint8_t channelHint = 0;
-    bool have = false;
-
+static inline int16_t wifiBridgeScanResult() {
     portENTER_CRITICAL(&gWifiBridgeMux);
-    int idx = wifiBridgeSelectNextNetworkIndex(apSsid);
-    if (idx >= 0 && idx < gWifiBridgeCfg.networkCount) {
-        gWifiBridgeCfg.activeIndex = idx;
-        gWifiBridgeCfg.nextTryIndex = (idx + 1) % gWifiBridgeCfg.networkCount;
-        memcpy(ssid, gWifiBridgeCfg.networks[idx].ssid, sizeof(ssid));
-        memcpy(pass, gWifiBridgeCfg.networks[idx].pass, sizeof(pass));
-        if (useChannelHint) channelHint = gWifiBridgeCfg.networks[idx].lastChannel;
-        have = true;
-    } else {
-        gWifiBridgeCfg.activeIndex = -1;
+    const bool starting = gWifiBridgeCfg.scan == UpstreamScan::Starting;
+    portEXIT_CRITICAL(&gWifiBridgeMux);
+    return starting ? WIFI_SCAN_RUNNING : WiFi.scanComplete();
+}
+
+static inline void wifiBridgeServiceScan() {
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    const bool running = gWifiBridgeCfg.scan == UpstreamScan::Running;
+    portEXIT_CRITICAL(&gWifiBridgeMux);
+    if (running && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
+        portENTER_CRITICAL(&gWifiBridgeMux);
+        gWifiBridgeCfg.scan = UpstreamScan::Idle;
+        portEXIT_CRITICAL(&gWifiBridgeMux);
+    }
+}
+
+static inline int32_t wifiBridgeTimeUntil(uint32_t deadline, uint32_t now) {
+    return static_cast<int32_t>(deadline - now);
+}
+
+static inline void wifiBridgeScheduleRetry(uint32_t now, UpstreamFailure kind, bool retrySame = false) {
+    const bool hasApClients = WiFi.softAPgetStationNum() > 0;
+    const bool throttled = thermalThrottleActive();
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    if (gWifiBridgeCfg.applyRequested || !gWifiBridgeCfg.enabled) {
+        portEXIT_CRITICAL(&gWifiBridgeMux);
+        return;
+    }
+
+    // Prefer a driver reason that arrived just before a locally detected failure.
+    uint8_t reason = 0;
+    if (gWifiBridgeCfg.pendingDisconnectEvent) {
+        kind = UpstreamFailure::Disconnect;
+        reason = gWifiBridgeCfg.pendingDisconnectReason;
+        retrySame = gWifiBridgeCfg.state == UpstreamState::Connected &&
+                    wifiBridgeIsTransientDisconnect(reason);
+    }
+    gWifiBridgeCfg.pendingDisconnectEvent = false;
+    if (kind == UpstreamFailure::Disconnect) ++gWifiBridgeCfg.disconnectCount;
+
+    gWifiBridgeCfg.lastFailure = {kind, reason, {}};
+    const int index = gWifiBridgeCfg.activeIndex;
+    if (wifiBridgeValidNetworkIndex(index)) {
+        SavedUpstreamNetwork& network = gWifiBridgeCfg.networks[index];
+        memcpy(gWifiBridgeCfg.lastFailure.ssid, network.ssid, sizeof(network.ssid));
+        if (retrySame) gWifiBridgeCfg.nextTryIndex = static_cast<uint8_t>(index);
+        else network.lastChannel = 0;
+    }
+    gWifiBridgeCfg.state = UpstreamState::RetryWait;
+    gWifiBridgeCfg.fastRetryPending = retrySame;
+    uint32_t delayMs = UPSTREAM_FAST_RETRY_DELAY_MS;
+    if (!retrySame) {
+        if (gWifiBridgeCfg.consecutiveFailures < kUpstreamBackoffSteps) {
+            ++gWifiBridgeCfg.consecutiveFailures;
+        }
+        delayMs = wifiBridgeComputeBackoffMs(gWifiBridgeCfg.consecutiveFailures - 1, hasApClients, throttled);
+    }
+    gWifiBridgeCfg.nextRetryMillis = now + delayMs;
+    portEXIT_CRITICAL(&gWifiBridgeMux);
+
+    gDnsFilter.clearCache();
+    if (kind != UpstreamFailure::IpLost) {
+        // The Arduino core can retry its first failure even with autoReconnect
+        // disabled. Cancel that attempt so the bridge's backoff still applies.
+        WiFi.disconnectAsync(false, false);
+    }
+}
+
+static inline void wifiBridgeStartConnect(uint32_t now) {
+    SavedUpstreamNetwork network;
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    if (gWifiBridgeCfg.applyRequested || !gWifiBridgeCfg.enabled ||
+        gWifiBridgeCfg.networkCount == 0 || gWifiBridgeCfg.scan != UpstreamScan::Idle) {
+        portEXIT_CRITICAL(&gWifiBridgeMux);
+        return;
+    }
+
+    // Rotate through saved networks without an extra full-channel scan.
+    const int index = wifiBridgeValidNetworkIndex(gWifiBridgeCfg.nextTryIndex) ? gWifiBridgeCfg.nextTryIndex : 0;
+    network = gWifiBridgeCfg.networks[index];
+    const int32_t channel = gWifiBridgeCfg.fastRetryPending && network.lastChannel <= 13 ? network.lastChannel : 0;
+    gWifiBridgeCfg.activeIndex = index;
+    gWifiBridgeCfg.nextTryIndex = (index + 1) % gWifiBridgeCfg.networkCount;
+    gWifiBridgeCfg.state = UpstreamState::Connecting;
+    gWifiBridgeCfg.fastRetryPending = false;
+    gWifiBridgeCfg.connectStartMillis = now;
+    portEXIT_CRITICAL(&gWifiBridgeMux);
+
+    // The legacy WiFi.begin() returns the current status, which may still be
+    // a failure from the preceding attempt. STA.connect() reports acceptance.
+    if (!WiFi.STA.begin() || !WiFi.STA.connect(network.ssid, network.pass[0] ? network.pass : nullptr, channel)) {
+        wifiBridgeScheduleRetry(millis(), UpstreamFailure::StartFailed);
+    }
+}
+
+static inline void wifiBridgeSetEnabled(bool enabled) {
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    gWifiBridgeCfg.enabled = enabled;
+    portEXIT_CRITICAL(&gWifiBridgeMux);
+}
+
+static inline void wifiBridgeRequestApply() {
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    gWifiBridgeCfg.applyRequested = true;
+    portEXIT_CRITICAL(&gWifiBridgeMux);
+}
+
+// Call with gWifiBridgeMux held.
+static inline void wifiBridgeResetConnection(UpstreamState state) {
+    gWifiBridgeCfg.state = state;
+    gWifiBridgeCfg.activeIndex = -1;
+    gWifiBridgeCfg.nextTryIndex = wifiBridgeValidNetworkIndex(gWifiBridgeCfg.preferredIndex)
+        ? static_cast<uint8_t>(gWifiBridgeCfg.preferredIndex) : 0;
+    gWifiBridgeCfg.consecutiveFailures = 0;
+    gWifiBridgeCfg.fastRetryPending = false;
+    gWifiBridgeCfg.pendingDisconnectEvent = false;
+    gWifiBridgeCfg.lastFailure = {};
+}
+
+static inline void wifiBridgeApplyConfig() {
+    const bool protect = thermalProtectActive();
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    const UpstreamState state =
+        !gWifiBridgeCfg.enabled ? UpstreamState::Disabled :
+        gWifiBridgeCfg.networkCount == 0 ? UpstreamState::NoNetworks :
+        protect ? UpstreamState::ThermalPaused : UpstreamState::Idle;
+    const bool apOnly = wifiBridgeIsInactive(state);
+    if (!gWifiBridgeCfg.applyRequested ||
+        (!apOnly && !protect && gWifiBridgeCfg.scan != UpstreamScan::Idle)) {
+        portEXIT_CRITICAL(&gWifiBridgeMux);
+        return;
+    }
+    gWifiBridgeCfg.applyRequested = false;
+    const bool stationActive = wifiBridgeIsConnecting(gWifiBridgeCfg.state) ||
+                               gWifiBridgeCfg.state == UpstreamState::Connected;
+    wifiBridgeResetConnection(state);
+    portEXIT_CRITICAL(&gWifiBridgeMux);
+
+    if (stationActive || WiFi.STA.connected()) WiFi.disconnect(false, true);
+    gDnsFilter.clearCache();
+    if (apOnly || protect) wifiBridgeForceApChannel1();
+}
+
+static inline void wifiBridgeServiceConnected(uint32_t now) {
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    if (gWifiBridgeCfg.applyRequested || !gWifiBridgeCfg.enabled || gWifiBridgeCfg.pendingDisconnectEvent) {
+        portEXIT_CRITICAL(&gWifiBridgeMux);
+        return;
+    }
+    if (gWifiBridgeCfg.state != UpstreamState::Connected) {
+        gWifiBridgeCfg.state = UpstreamState::Connected;
+        gWifiBridgeCfg.lastFailure = {};
+        gWifiBridgeCfg.consecutiveFailures = 0;
+        gWifiBridgeCfg.fastRetryPending = false;
+        ++gWifiBridgeCfg.connectSuccessCount;
+    } else if (now - gWifiBridgeCfg.lastConnectedSyncMillis < 5000u) {
+        portEXIT_CRITICAL(&gWifiBridgeMux);
+        return;
+    }
+    gWifiBridgeCfg.lastConnectedSyncMillis = now;
+    portEXIT_CRITICAL(&gWifiBridgeMux);
+
+    // Refresh the channel hint in case the upstream moved to a new channel.
+    const String currentSsid = WiFi.SSID();
+    uint8_t channel = 0;
+    wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+    if (esp_wifi_get_channel(&channel, &second) != ESP_OK) channel = 0;
+
+    bool preferredChanged = false;
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    const int index = wifiBridgeFindNetwork(currentSsid);
+    if (index >= 0 && !gWifiBridgeCfg.applyRequested) {
+        gWifiBridgeCfg.activeIndex = index;
+        if (channel >= 1 && channel <= 13) gWifiBridgeCfg.networks[index].lastChannel = channel;
+        if (gWifiBridgeCfg.preferredIndex != index) {
+            gWifiBridgeCfg.preferredIndex = index;
+            preferredChanged = true;
+        }
     }
     portEXIT_CRITICAL(&gWifiBridgeMux);
 
-    const uint32_t now = millis();
-    if (!have) {
-        gWifiBridgeCfg.connecting = false;
-        gWifiBridgeCfg.lastAttemptMillis = now;
-        return;
+    if (preferredChanged) {
+        Preferences p;
+        if (p.begin("fsd", false)) {
+            p.putChar("ub_pref", static_cast<int8_t>(index));
+            p.end();
+        }
     }
-
-    gWifiBridgeCfg.connecting = true;
-    gWifiBridgeCfg.usedChannelHint = (channelHint >= 1 && channelHint <= 13);
-    gWifiBridgeCfg.pendingDisconnectEvent = false;
-    gWifiBridgeCfg.pendingGotIpEvent = false;
-    gWifiBridgeCfg.connectStartMillis = now;
-    gWifiBridgeCfg.lastAttemptMillis = now;
-
-    if (WiFi.status() == WL_CONNECTED) {
-        WiFi.disconnect(false, false);
-    }
-    const int32_t ch = gWifiBridgeCfg.usedChannelHint ? static_cast<int32_t>(channelHint) : 0;
-    WiFi.begin(static_cast<const char*>(ssid),
-               pass[0] != '\0' ? static_cast<const char*>(pass) : static_cast<const char*>(nullptr),
-               ch);
 }
 
-static inline void wifiBridgeRequestApply() { gWifiBridgeCfg.applyRequested = true; }
+static inline void serviceUpstreamWiFi() {
+    wifiBridgeServiceScan();
+    wifiBridgeApplyConfig();
 
-static inline void wifiBridgeApplyConfig(const char* apSsid) {
-    // Apply always resets the backoff counter — user-driven config change is
-    // an explicit signal to retry promptly even if the previous attempts were
-    // in long-backoff territory.
-    gWifiBridgeCfg.consecutiveFailures = 0;
-    gWifiBridgeCfg.connecting = false;
-    gWifiBridgeCfg.wasConnected = false;
-    gWifiBridgeCfg.fastRetryPending = false;
-    gWifiBridgeCfg.usedChannelHint = false;
-    gWifiBridgeCfg.pendingDisconnectEvent = false;
-    gWifiBridgeCfg.pendingGotIpEvent = false;
-    gWifiBridgeCfg.lastDisconnectReason = 0;
-    gWifiBridgeCfg.nextRetryMillis = 0;
-    gWifiBridgeCfg.lastConnectedSyncMillis = 0;
-
-    if (thermalProtectActive() || !gWifiBridgeCfg.enabled || !wifiBridgeHasCredentials()) {
-        WiFi.disconnect(false, true);
-        gDnsFilter.clearCache();
-        gWifiBridgeCfg.activeIndex = -1;
-        gWifiBridgeCfg.nextTryIndex = 0;
-        gWifiBridgeCfg.lastAttemptMillis = 0;
-        wifiBridgeForceApChannel1();
+    const bool protect = thermalProtectActive();
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    // The management task saves changes before asking the loop to apply them.
+    // Stay inactive until then so enabling the uplink starts a single attempt.
+    if (gWifiBridgeCfg.applyRequested || wifiBridgeIsInactive(gWifiBridgeCfg.state) ||
+        !gWifiBridgeCfg.enabled || gWifiBridgeCfg.networkCount == 0) {
+        portEXIT_CRITICAL(&gWifiBridgeMux);
         return;
     }
-
-    WiFi.disconnect(false, true);
-    gDnsFilter.clearCache();
-    gWifiBridgeCfg.activeIndex = -1;
-    // Start with the last-known-good network if it's still in the saved list.
-    // Falls back to round-robin from index 0 if no preference exists.
-    if (gWifiBridgeCfg.preferredIndex >= 0
-     && gWifiBridgeCfg.preferredIndex < gWifiBridgeCfg.networkCount) {
-        gWifiBridgeCfg.nextTryIndex = (uint8_t)gWifiBridgeCfg.preferredIndex;
-    } else {
-        gWifiBridgeCfg.nextTryIndex = 0;
-    }
-    wifiBridgeStartConnect(apSsid, /*useChannelHint=*/false);
-}
-
-static inline void serviceUpstreamWiFi(const char* apSsid) {
-    if (gWifiBridgeCfg.applyRequested) {
-        gWifiBridgeCfg.applyRequested = false;
-        wifiBridgeApplyConfig(apSsid);
-        return;
-    }
-
-    if (!gWifiBridgeCfg.enabled || !wifiBridgeHasCredentials()) return;
-
-    if (thermalProtectActive()) {
-        if (WiFi.status() == WL_CONNECTED || gWifiBridgeCfg.connecting) {
+    if (protect) {
+        const bool entering = gWifiBridgeCfg.state != UpstreamState::ThermalPaused;
+        if (entering) wifiBridgeResetConnection(UpstreamState::ThermalPaused);
+        portEXIT_CRITICAL(&gWifiBridgeMux);
+        if (entering) {
             WiFi.disconnect(false, true);
             gDnsFilter.clearCache();
-            gWifiBridgeCfg.activeIndex = -1;
-            gWifiBridgeCfg.connecting = false;
-            gWifiBridgeCfg.wasConnected = false;
-            gWifiBridgeCfg.fastRetryPending = false;
-            gWifiBridgeCfg.lastAttemptMillis = 0;
-            gWifiBridgeCfg.nextRetryMillis = 0;
         }
         return;
     }
-
-    // Never collide with an active async Wi-Fi scan triggered by /api/scan.
-    if (WiFi.scanComplete() == WIFI_SCAN_RUNNING) {
-        return;
-    }
+    if (gWifiBridgeCfg.state == UpstreamState::ThermalPaused) gWifiBridgeCfg.state = UpstreamState::Idle;
+    const UpstreamState state = gWifiBridgeCfg.state;
+    const uint32_t connectStart = gWifiBridgeCfg.connectStartMillis;
+    const uint32_t retryAt = gWifiBridgeCfg.nextRetryMillis;
+    const bool disconnected = gWifiBridgeCfg.pendingDisconnectEvent;
+    const bool waitingForIpRecovery = gWifiBridgeCfg.lastFailure.kind == UpstreamFailure::IpLost;
+    portEXIT_CRITICAL(&gWifiBridgeMux);
 
     const uint32_t now = millis();
-
-    // 1. Connected path: record channel hint, reset backoff, persist preferred SSID.
-    //    Throttle WiFi.SSID() / esp_wifi_get_channel() IPC + heap String to
-    //    connect transitions or every 5 s instead of running at 100 Hz in loop().
-    if (WiFi.status() == WL_CONNECTED) {
-        const bool needSync = !gWifiBridgeCfg.wasConnected ||
-                              gWifiBridgeCfg.pendingGotIpEvent ||
-                              (now - gWifiBridgeCfg.lastConnectedSyncMillis >= 5000u);
-        gWifiBridgeCfg.connecting = false;
-        gWifiBridgeCfg.wasConnected = true;
-        gWifiBridgeCfg.fastRetryPending = false;
-        gWifiBridgeCfg.pendingDisconnectEvent = false;
-        gWifiBridgeCfg.pendingGotIpEvent = false;
-        gWifiBridgeCfg.consecutiveFailures = 0;
-        if (!needSync) return;
-        gWifiBridgeCfg.lastConnectedSyncMillis = now;
-
-        String currentSsid = WiFi.SSID();
-        uint8_t currentCh = 0;
-        wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
-        if (esp_wifi_get_channel(&currentCh, &second) != ESP_OK) currentCh = 0;
-
-        int idx = -1;
-        bool prefChanged = false;
-        portENTER_CRITICAL(&gWifiBridgeMux);
-        idx = wifiBridgeFindNetwork(currentSsid);
-        if (idx >= 0) {
-            gWifiBridgeCfg.activeIndex = idx;
-            if (currentCh >= 1 && currentCh <= 13) {
-                gWifiBridgeCfg.networks[idx].lastChannel = currentCh;
-            }
-            if (gWifiBridgeCfg.preferredIndex != idx) {
-                gWifiBridgeCfg.preferredIndex = idx;
-                prefChanged = true;
-            }
-        }
-        portEXIT_CRITICAL(&gWifiBridgeMux);
-
-        if (prefChanged && idx >= 0) {
-            Preferences p;
-            if (p.begin("fsd", false)) {
-                p.putChar("ub_pref", (int8_t)idx);
-                p.end();
-            }
-        }
+    if (disconnected) {
+        wifiBridgeScheduleRetry(now, UpstreamFailure::Disconnect);
         return;
     }
 
-    // 2. Process asynchronous STA_DISCONNECTED event.
-    if (gWifiBridgeCfg.pendingDisconnectEvent) {
-        gWifiBridgeCfg.pendingDisconnectEvent = false;
-        const uint8_t reason = gWifiBridgeCfg.lastDisconnectReason;
-        const bool droppedFromConnected = gWifiBridgeCfg.wasConnected;
-        gWifiBridgeCfg.wasConnected = false;
-        gWifiBridgeCfg.connecting = false;
-        gDnsFilter.clearCache();
-
-        if (droppedFromConnected && wifiBridgeIsTransientDisconnect(reason) &&
-            gWifiBridgeCfg.activeIndex >= 0 &&
-            gWifiBridgeCfg.activeIndex < gWifiBridgeCfg.networkCount &&
-            !gWifiBridgeCfg.fastRetryPending) {
-            // Brief link loss on a healthy upstream: retry the SAME SSID once
-            // after 2 s using its cached channel hint (~150 ms re-assoc).
-            gWifiBridgeCfg.fastRetryPending = true;
+    const bool connecting = wifiBridgeIsConnecting(state);
+    if ((connecting || state == UpstreamState::Connected ||
+         (state == UpstreamState::RetryWait && waitingForIpRecovery)) && WiFi.isConnected()) {
+        wifiBridgeServiceConnected(now);
+        return;
+    }
+    if (connecting) {
+        const bool associated = WiFi.STA.connected();
+        if (now - connectStart >= UPSTREAM_CONNECT_TIMEOUT_MS) {
+            wifiBridgeScheduleRetry(now, associated ? UpstreamFailure::DhcpTimeout : UpstreamFailure::ConnectTimeout);
+        } else if (associated != (state == UpstreamState::ObtainingIp)) {
             portENTER_CRITICAL(&gWifiBridgeMux);
-            if (gWifiBridgeCfg.activeIndex >= 0 && gWifiBridgeCfg.activeIndex < gWifiBridgeCfg.networkCount) {
-                gWifiBridgeCfg.nextTryIndex = static_cast<uint8_t>(gWifiBridgeCfg.activeIndex);
-            }
+            gWifiBridgeCfg.state = associated ? UpstreamState::ObtainingIp : UpstreamState::Connecting;
             portEXIT_CRITICAL(&gWifiBridgeMux);
-            gWifiBridgeCfg.nextRetryMillis = now + UPSTREAM_FAST_RETRY_DELAY_MS;
-            return;
         }
-
-        // Failed attempt or non-transient disconnect: clear stale channel hint
-        // so the next try scans all channels (hotspot may have changed channel).
-        portENTER_CRITICAL(&gWifiBridgeMux);
-        if (gWifiBridgeCfg.activeIndex >= 0 && gWifiBridgeCfg.activeIndex < gWifiBridgeCfg.networkCount) {
-            gWifiBridgeCfg.networks[gWifiBridgeCfg.activeIndex].lastChannel = 0;
-        }
-        portEXIT_CRITICAL(&gWifiBridgeMux);
-
-        gWifiBridgeCfg.fastRetryPending = false;
-        if (gWifiBridgeCfg.consecutiveFailures < kUpstreamBackoffSteps) {
-            gWifiBridgeCfg.consecutiveFailures++;
-        }
-        const uint32_t delayMs = wifiBridgeComputeBackoffMs(
-            gWifiBridgeCfg.consecutiveFailures - 1,
-            WiFi.softAPgetStationNum() > 0,
-            thermalThrottleActive());
-        gWifiBridgeCfg.nextRetryMillis = now + delayMs;
         return;
     }
-
-    // 3. While an attempt is actively in flight (scan / WPA handshake / DHCP),
-    //    wait up to UPSTREAM_CONNECT_TIMEOUT_MS (12 s) instead of aborting at 3 s.
-    if (gWifiBridgeCfg.connecting) {
-        if (now - gWifiBridgeCfg.connectStartMillis < UPSTREAM_CONNECT_TIMEOUT_MS) {
-            return;
-        }
-        // Timed out waiting for association or DHCP.
-        WiFi.disconnect(false, false);
-        gWifiBridgeCfg.connecting = false;
-        gWifiBridgeCfg.wasConnected = false;
-        gWifiBridgeCfg.fastRetryPending = false;
-        portENTER_CRITICAL(&gWifiBridgeMux);
-        if (gWifiBridgeCfg.activeIndex >= 0 && gWifiBridgeCfg.activeIndex < gWifiBridgeCfg.networkCount) {
-            gWifiBridgeCfg.networks[gWifiBridgeCfg.activeIndex].lastChannel = 0;
-        }
-        portEXIT_CRITICAL(&gWifiBridgeMux);
-        if (gWifiBridgeCfg.consecutiveFailures < kUpstreamBackoffSteps) {
-            gWifiBridgeCfg.consecutiveFailures++;
-        }
-        const uint32_t delayMs = wifiBridgeComputeBackoffMs(
-            gWifiBridgeCfg.consecutiveFailures - 1,
-            WiFi.softAPgetStationNum() > 0,
-            thermalThrottleActive());
-        gWifiBridgeCfg.nextRetryMillis = now + delayMs;
+    if (state == UpstreamState::Connected) {
+        // The station may lose IPv4 while still associated. Give DHCP a chance
+        // to recover before restarting the same SSID.
+        const UpstreamFailure kind = WiFi.STA.connected() ? UpstreamFailure::IpLost : UpstreamFailure::LinkLost;
+        wifiBridgeScheduleRetry(now, kind, true);
         return;
     }
-
-    // 4. Handle unexpected silent drop without event (safety net).
-    if (gWifiBridgeCfg.wasConnected) {
-        gWifiBridgeCfg.wasConnected = false;
-        gDnsFilter.clearCache();
-        gWifiBridgeCfg.nextRetryMillis = now + UPSTREAM_FAST_RETRY_DELAY_MS;
-        return;
-    }
-
-    // 5. Waiting for backoff timer to expire before next attempt.
-    if (gWifiBridgeCfg.lastAttemptMillis == 0 ||
-        static_cast<int32_t>(now - gWifiBridgeCfg.nextRetryMillis) >= 0) {
-        const bool useHint = gWifiBridgeCfg.fastRetryPending;
-        gWifiBridgeCfg.fastRetryPending = false;
-        wifiBridgeStartConnect(apSsid, useHint);
+    if (state != UpstreamState::RetryWait || wifiBridgeTimeUntil(retryAt, now) <= 0) {
+        wifiBridgeStartConnect(now);
     }
 }
 
 static inline void syncNATState() {
-    bool shouldEnable = WiFi.status() == WL_CONNECTED;
+    const bool shouldEnable = WiFi.isConnected();
     if (gNatEnabled == shouldEnable) return;
 
 #if ESP_IDF_VERSION_MAJOR >= 5
@@ -639,8 +696,9 @@ static inline void syncNATState() {
 // Uses the "fsd" namespace (shared with main.cpp) and its own key prefixes
 // (ub_*) to avoid collision.
 
-// Tesla 推荐方案 — 当前 (v9): 基础服务 + 百度地图 + QQ/网易云/Apple Music
-// + 豆包（Doubao）相关域名 + 阿里云 NTP。
+// Tesla 推荐方案 — 当前 (v10): 基础服务 + 百度地图 + QQ/网易云/Apple Music
+// + 豆包（Doubao）相关域名 + 阿里云 NTP + QQ 音乐补充域名。
+// v10 相比 v9：新增 gtimg.com / aisee.tv / lrts.me / myapp.com。
 // v9 相比 v8：新增 ntp1/2/3.aliyun.com，保证车机时间同步可用。
 // v7 相比 v6：把 connman.vn.cloud.tesla.cn 加回白名单首位（用户指定）；
 // www.tesla.cn 仍不放行。黑名单沿用 v6（含 assistant-api.prd.cnn1）。
@@ -649,7 +707,8 @@ static inline void syncNATState() {
 // ⚠️ 关于两个特殊域名：
 //   • hermes-prd.vn.cloud.tesla.cn：默认不放行（无车控版更安全）。仅 Model
 //     3/Y 可能需要开启；Model S/X 不开启也会请求配置，且 S/X 请勿开启。
-//     管理页可勾选「hermes 远程车控」，运行时追加到白名单最后一项；可能
+//     管理页可勾选「hermes 远程车控」，运行时只追加 hermes-prd 到白名单
+//     最后一项；hermes-stream / hermes-x2-api / signaling 仍阻断。可能
 //     触发 Tesla 风控甚至封禁，请谨慎使用。
 //   • api-prd.vn.cloud.tesla.cn：默认放入黑名单。车机恢复出厂设置后，如
 //     QQ 音乐无法显示扫码登录 / 网易云音乐异常，可能需要先把它加入白名单
@@ -658,24 +717,31 @@ static inline void syncNATState() {
 //     或断开 Wi-Fi。
 //
 // ⚠️ 一键恢复默认通过 /api/wifi-bridge/set?dnsReset=allow|block|all 直接使用
-//    本文件的 kTeslaMinAllowV9 / kTeslaMinBlockV7，前端不再维护重复的预设常量。
-// v9 默认 allowlist：在 v8 基础上加入阿里云 NTP，车机时间同步常用。
+//    本文件的 kTeslaMinAllowV10 / kTeslaMinBlockV8，前端不再维护重复的预设常量。
+// v10 默认 allowlist：在 v9 基础上补齐 QQ 音乐实际使用的 4 个未被父域覆盖的
+// 域名——gtimg.com（thirdparty.gtimg.com 等腾讯 CDN）、aisee.tv（全民K歌
+// 音频）、lrts.me（懒人听书）、myapp.com（NS 为 qq.com，QQ 音乐 SDK 下载）。
+// 其余 38 条已由 qq.com / tencentmusic.com / bdycdn.cn 父域覆盖，不重复添加。
+static const char* kTeslaMinAllowV10 =
+    "connman.vn.cloud.tesla.cn nav-prd-maps.tesla.cn media-server-me.tesla.cn maps-cn-prd.go.tesla.services volcengine.com volces.com volcengineapi.com volccdn.com baidu.com bdimg.com bcebos.com qq.com qlogo.cn gtimg.cn gtimg.com qpic.cn tencentmusic.com bdycdn.cn qplaycloud.y.qq.com y.gtimg.cn y.qq.com stat6.y.qq.com music-file.y.qq.com qpic.y.qq.com isure6.stream.qqmusic.qq.com isure6-stream-qqmusic.a.bdycdn.cn aisee.tv lrts.me myapp.com 163.com 126.com 126.net netease.com 163jiasu.com 163yun.com *.apple.com mzstatic.com doubao.com doubao.cn doubaoapps.com doubaocdn.com butterflyai.cn butterfly-static.cn picpic-ai.cn pixeldance.com byteimg.com bytescm.com bytednsdoc.com pstatp.com snssdk.com bytedance.com ntp1.aliyun.com ntp2.aliyun.com ntp3.aliyun.com";
+
+// v9 默认 allowlist — 仅用于识别未自定义过的配置并迁移到 v10
 static const char* kTeslaMinAllowV9 =
     "connman.vn.cloud.tesla.cn nav-prd-maps.tesla.cn media-server-me.tesla.cn maps-cn-prd.go.tesla.services volcengine.com volces.com volcengineapi.com volccdn.com baidu.com bdimg.com bcebos.com qq.com qlogo.cn gtimg.cn qpic.cn tencentmusic.com bdycdn.cn qplaycloud.y.qq.com y.gtimg.cn y.qq.com stat6.y.qq.com music-file.y.qq.com qpic.y.qq.com isure6.stream.qqmusic.qq.com isure6-stream-qqmusic.a.bdycdn.cn 163.com 126.com 126.net netease.com 163jiasu.com 163yun.com *.apple.com mzstatic.com doubao.com doubao.cn doubaoapps.com doubaocdn.com butterflyai.cn butterfly-static.cn picpic-ai.cn pixeldance.com byteimg.com bytescm.com bytednsdoc.com pstatp.com snssdk.com bytedance.com ntp1.aliyun.com ntp2.aliyun.com ntp3.aliyun.com";
 
-// v8 默认 allowlist — 仅用于识别未自定义过的配置并迁移到 v9
+// v8 默认 allowlist — 仅用于识别未自定义过的配置并迁移到 v10
 static const char* kTeslaMinAllowV8 =
     "connman.vn.cloud.tesla.cn nav-prd-maps.tesla.cn media-server-me.tesla.cn maps-cn-prd.go.tesla.services volcengine.com volces.com volcengineapi.com volccdn.com baidu.com bdimg.com bcebos.com qq.com qlogo.cn gtimg.cn qpic.cn tencentmusic.com bdycdn.cn qplaycloud.y.qq.com y.gtimg.cn y.qq.com stat6.y.qq.com music-file.y.qq.com qpic.y.qq.com isure6.stream.qqmusic.qq.com isure6-stream-qqmusic.a.bdycdn.cn 163.com 126.com 126.net netease.com 163jiasu.com 163yun.com *.apple.com mzstatic.com doubao.com doubao.cn doubaoapps.com doubaocdn.com butterflyai.cn butterfly-static.cn picpic-ai.cn pixeldance.com byteimg.com bytescm.com bytednsdoc.com pstatp.com snssdk.com bytedance.com";
 
-// v7 默认 allowlist — 仅用于识别未自定义过的配置并迁移到 v9
+// v7 默认 allowlist — 仅用于识别未自定义过的配置并迁移到 v10
 static const char* kTeslaMinAllowV7 =
     "connman.vn.cloud.tesla.cn nav-prd-maps.tesla.cn media-server-me.tesla.cn maps-cn-prd.go.tesla.services volcengine.com volces.com volcengineapi.com volccdn.com baidu.com bdimg.com bcebos.com qq.com qlogo.cn gtimg.cn qpic.cn tencentmusic.com bdycdn.cn 163.com 126.com 126.net netease.com 163jiasu.com 163yun.com *.apple.com mzstatic.com doubao.com doubao.cn doubaoapps.com doubaocdn.com butterflyai.cn butterfly-static.cn picpic-ai.cn pixeldance.com byteimg.com bytescm.com bytednsdoc.com pstatp.com snssdk.com bytedance.com";
 
-// v6 默认 allowlist — 仅用于识别未自定义过的配置并迁移到 v9
+// v6 默认 allowlist — 仅用于识别未自定义过的配置并迁移到 v10
 static const char* kTeslaMinAllowV6 =
     "nav-prd-maps.tesla.cn media-server-me.tesla.cn maps-cn-prd.go.tesla.services volcengine.com volces.com volcengineapi.com volccdn.com baidu.com bdimg.com bcebos.com qq.com qlogo.cn gtimg.cn qpic.cn tencentmusic.com bdycdn.cn 163.com 126.com 126.net netease.com 163jiasu.com 163yun.com *.apple.com mzstatic.com doubao.com doubao.cn doubaoapps.com doubaocdn.com butterflyai.cn butterfly-static.cn picpic-ai.cn pixeldance.com byteimg.com bytescm.com bytednsdoc.com pstatp.com snssdk.com bytedance.com";
 
-// v5 默认 allowlist — 仅用于识别未自定义过的配置并迁移到 v9
+// v5 默认 allowlist — 仅用于识别未自定义过的配置并迁移到 v10
 static const char* kTeslaMinAllowV5 =
     "connman.vn.cloud.tesla.cn nav-prd-maps.tesla.cn media-server-me.tesla.cn maps-cn-prd.go.tesla.services www.tesla.cn volcengine.com volces.com volcengineapi.com volccdn.com baidu.com bdimg.com bcebos.com qq.com qlogo.cn gtimg.cn qpic.cn tencentmusic.com bdycdn.cn 163.com 126.com 126.net netease.com 163jiasu.com 163yun.com *.apple.com mzstatic.com doubao.com doubao.cn doubaoapps.com doubaocdn.com butterflyai.cn butterfly-static.cn picpic-ai.cn pixeldance.com byteimg.com bytescm.com bytednsdoc.com pstatp.com snssdk.com bytedance.com";
 
@@ -695,27 +761,38 @@ static const char* kTeslaMinAllowV2 =
 static const char* kTeslaMinAllowV1 =
     "connman.vn.cloud.tesla.cn nav-prd-maps.tesla.cn hermes-prd.vn.cloud.tesla.cn signaling.vn.cloud.tesla.cn media-server-me.tesla.cn www.tesla.cn maps-cn-prd.go.tesla.services volcengine.com volces.com volcengineapi.com volccdn.com";
 
-// v7 默认黑名单（外网）：控车/配置、母舰、语音助手、遥测、文件与升级端点，
-// 以及 amazonaws.com.cn。FSD 劫持开启时其中 mothership/api-prd 由本地
-// 443/4567 接管；劫持关闭时按黑名单阻断，避免车机直连外网被云端改写配置。
+// v8 默认黑名单（外网）：v7 的控车/配置、母舰、语音助手、遥测、hermes、
+// 文件与升级端点全部保留，并按实车 DNS 抓包补齐：
+//   • api-ap-prd / device-api / hermes-x2-api / signaling / streaming；
+//   • tesla.services.vn.cloud.tesla.cn（str01/02/03 流媒体）；
+//   • vehicle-files.tesla.cn、firmware.tesla.cn；
+//   • amazonaws.com（全球区）与 Hermes 快照 S3（中国区 + 全球区）。
+// FSD 劫持开启时其中 mothership/api-prd 由本地 443/4567 接管；劫持关闭时
+// 按黑名单阻断，避免车机直连外网被云端改写配置。
 // hermes-prd 默认也在这里；启用「hermes 远程车控」时前端会把它从黑名单
 // 临时移除，关闭车控后再加回。
+// 注：api-prd/api-ap-prd/device-api 与 str01-03 当前共用同一个 ELB IP，
+// 显式列出用于后续 IP 变化、IP 层缓存与审计可读性。
+static const char* kTeslaMinBlockV8 =
+    "api-prd.vn.cloud.tesla.cn api-ap-prd.vn.cloud.tesla.cn device-api.prd.cn.vn.cloud.tesla.cn mothership.vn.teslamotors.com mothership.vn.cloud.tesla.cn assistant-api.prd.cnn1.vn.cloud.tesla.cn apigateway-x2-trigger.tesla.cn hermes-prd.vn.cloud.tesla.cn hermes-stream-prd.vn.cloud.tesla.cn hermes-x2-api.prd.vn.cloud.tesla.cn signaling.vn.cloud.tesla.cn telemetry-prd.vn.cloud.tesla.cn streaming.vn.cloud.tesla.cn tesla.services.vn.cloud.tesla.cn vehicle-files.prd.cnn1.vn.cloud.tesla.cn vehicle-files.prd.cn1.vn.cloud.tesla.cn vehicle-files.tesla.cn upgrade.vn.cloud.tesla.cn firmware.tesla.cn amazonaws.com.cn amazonaws.com tesla-hermes-snapshot-motors.s3.cn-north-1.amazonaws.com.cn tesla-hermes-snapshot-motors.s3.amazonaws.com";
+
+// v7 默认黑名单 — 仅用于识别未自定义过的配置并迁移到 v8
 static const char* kTeslaMinBlockV7 =
     "api-prd.vn.cloud.tesla.cn mothership.vn.teslamotors.com mothership.vn.cloud.tesla.cn assistant-api.prd.cnn1.vn.cloud.tesla.cn telemetry-prd.vn.cloud.tesla.cn hermes-stream-prd.vn.cloud.tesla.cn hermes-prd.vn.cloud.tesla.cn apigateway-x2-trigger.tesla.cn vehicle-files.prd.cnn1.vn.cloud.tesla.cn vehicle-files.prd.cn1.vn.cloud.tesla.cn upgrade.vn.cloud.tesla.cn amazonaws.com.cn";
 
-// v6 默认黑名单 — 仅用于识别未自定义过的配置并迁移到 v7
+// v6 默认黑名单 — 仅用于识别未自定义过的配置并迁移到 v8
 static const char* kTeslaMinBlockV6 =
     "api-prd.vn.cloud.tesla.cn mothership.vn.teslamotors.com mothership.vn.cloud.tesla.cn assistant-api.prd.cnn1.vn.cloud.tesla.cn";
 
-// v5 默认黑名单 — 仅用于识别未自定义过的配置并迁移到 v6
+// v5 默认黑名单 — 仅用于识别未自定义过的配置并迁移到 v8
 static const char* kTeslaMinBlockV5 =
     "api-prd.vn.cloud.tesla.cn mothership.vn.teslamotors.com mothership.vn.cloud.tesla.cn";
 
-// v4 默认黑名单 — 仅用于识别未自定义过的配置并迁移
+// v4 默认黑名单 — 仅用于识别未自定义过的配置并迁移到 v8
 static const char* kTeslaMinBlockV4 =
     "api-prd.vn.cloud.tesla.cn";
 
-// 旧版默认黑名单 — 仅用于识别未自定义过的配置并迁移
+// 旧版默认黑名单 — 仅用于识别未自定义过的配置并迁移到 v8
 static const char* kTeslaMinBlockV3 =
     "tesla.cn tesla.com teslamotors.com tesla.services";
 
@@ -755,8 +832,8 @@ static inline void wifiBridgeLoadConfig() {
     // the ub_init flag persists so we never overwrite their choices.
     if (!initialized) {
         gDnsFilterCfg.enabled = true;
-        wifiBridgeCopyStr(gDnsFilterCfg.allowlist, sizeof(gDnsFilterCfg.allowlist), kTeslaMinAllowV9);
-        wifiBridgeCopyStr(gDnsFilterCfg.blocklist, sizeof(gDnsFilterCfg.blocklist), kTeslaMinBlockV7);
+        wifiBridgeCopyStr(gDnsFilterCfg.allowlist, sizeof(gDnsFilterCfg.allowlist), kTeslaMinAllowV10);
+        wifiBridgeCopyStr(gDnsFilterCfg.blocklist, sizeof(gDnsFilterCfg.blocklist), kTeslaMinBlockV8);
         dnsPublishApInternetPolicy(gDnsFilterCfg);
         Preferences p2;
         p2.begin("fsd", false);
@@ -768,9 +845,10 @@ static inline void wifiBridgeLoadConfig() {
         return;
     }
 
-    // Migration: 老用户如果 allowlist 完全等于 v1~v8 默认值（未自定义过），
-    // 自动升级到 v9（新增阿里云 NTP）。黑名单只要仍是旧默认值（v3/v4/v5/v6）
-    // 就升级到 v7（新增遥测/文件/升级等端点与 hermes 默认阻断）；用户改过则不动。
+    // Migration: 老用户如果 allowlist 完全等于 v1~v9 默认值（未自定义过），
+    // 自动升级到 v10（补齐 QQ 音乐 gtimg.com/aisee.tv/lrts.me/myapp.com）。
+    // 黑名单只要仍是旧默认值（v3~v7）就升级到 v8（新增 api-ap/hermes-x2/
+    // 流媒体/OTA 与 AWS/S3 端点）；用户改过则不动。
     bool allowChanged = false;
     bool blockChanged = false;
     if (strcmp(gDnsFilterCfg.allowlist, kTeslaMinAllowV1) == 0 ||
@@ -780,15 +858,17 @@ static inline void wifiBridgeLoadConfig() {
         strcmp(gDnsFilterCfg.allowlist, kTeslaMinAllowV5) == 0 ||
         strcmp(gDnsFilterCfg.allowlist, kTeslaMinAllowV6) == 0 ||
         strcmp(gDnsFilterCfg.allowlist, kTeslaMinAllowV7) == 0 ||
-        strcmp(gDnsFilterCfg.allowlist, kTeslaMinAllowV8) == 0) {
-        wifiBridgeCopyStr(gDnsFilterCfg.allowlist, sizeof(gDnsFilterCfg.allowlist), kTeslaMinAllowV9);
+        strcmp(gDnsFilterCfg.allowlist, kTeslaMinAllowV8) == 0 ||
+        strcmp(gDnsFilterCfg.allowlist, kTeslaMinAllowV9) == 0) {
+        wifiBridgeCopyStr(gDnsFilterCfg.allowlist, sizeof(gDnsFilterCfg.allowlist), kTeslaMinAllowV10);
         allowChanged = true;
     }
     if (strcmp(gDnsFilterCfg.blocklist, kTeslaMinBlockV3) == 0 ||
         strcmp(gDnsFilterCfg.blocklist, kTeslaMinBlockV4) == 0 ||
         strcmp(gDnsFilterCfg.blocklist, kTeslaMinBlockV5) == 0 ||
-        strcmp(gDnsFilterCfg.blocklist, kTeslaMinBlockV6) == 0) {
-        wifiBridgeCopyStr(gDnsFilterCfg.blocklist, sizeof(gDnsFilterCfg.blocklist), kTeslaMinBlockV7);
+        strcmp(gDnsFilterCfg.blocklist, kTeslaMinBlockV6) == 0 ||
+        strcmp(gDnsFilterCfg.blocklist, kTeslaMinBlockV7) == 0) {
+        wifiBridgeCopyStr(gDnsFilterCfg.blocklist, sizeof(gDnsFilterCfg.blocklist), kTeslaMinBlockV8);
         blockChanged = true;
     }
     dnsPublishApInternetPolicy(gDnsFilterCfg);
@@ -841,34 +921,90 @@ static inline void wifiBridgeSaveConfig() {
     p.end();
 }
 
-// ── Status text helpers ───────────────────────────────────────────────────────
-static inline const char* wifiBridgeUpstreamStatusText() {
-    if (!gWifiBridgeCfg.enabled)        return "未启用";
-    if (!wifiBridgeHasCredentials())    return "未配置热点";
-    if (thermalProtectActive())         return "过热保护中";
-    if (WiFi.status() == WL_CONNECTED)  return "已连接";
-    if (gWifiBridgeCfg.connecting)      return "连接中";
-
-    const uint8_t reason = gWifiBridgeCfg.lastDisconnectReason;
-    if (reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT) {
-        return "认证/密码失败";
+// ── Management status ────────────────────────────────────────────────────────
+static inline UpstreamStatus wifiBridgeGetStatus(UpstreamNetworkStatus* networks = nullptr) {
+    UpstreamStatus status;
+    portENTER_CRITICAL(&gWifiBridgeMux);
+    status.enabled = gWifiBridgeCfg.enabled;
+    status.networkCount = gWifiBridgeCfg.networkCount;
+    status.preferredIndex = gWifiBridgeCfg.preferredIndex;
+    status.connectSuccessCount = gWifiBridgeCfg.connectSuccessCount;
+    status.disconnectCount = gWifiBridgeCfg.disconnectCount;
+    if (networks) {
+        for (uint8_t i = 0; i < status.networkCount; ++i) {
+            const auto& network = gWifiBridgeCfg.networks[i];
+            memcpy(networks[i].ssid, network.ssid, sizeof(network.ssid));
+            networks[i].hasPass = network.pass[0] != '\0';
+        }
     }
-    if (reason == WIFI_REASON_NO_AP_FOUND)    return "找不到热点";
-    if (reason == WIFI_REASON_BEACON_TIMEOUT) return "信号丢失";
 
-    switch (WiFi.status()) {
-        case WL_NO_SSID_AVAIL:   return "找不到热点";
-        case WL_CONNECT_FAILED:  return "连接失败";
-        case WL_CONNECTION_LOST: return "连接丢失";
-        case WL_DISCONNECTED:    return "等待重连";
-        case WL_IDLE_STATUS:
-        default:                 return "连接中";
+    if (!status.enabled) {
+        status.state = UpstreamState::Disabled;
+    } else if (status.networkCount == 0) {
+        status.state = UpstreamState::NoNetworks;
+    } else if (gWifiBridgeCfg.state == UpstreamState::ThermalPaused) {
+        status.state = UpstreamState::ThermalPaused;
+    } else {
+        status.state = gWifiBridgeCfg.applyRequested || wifiBridgeIsInactive(gWifiBridgeCfg.state)
+            ? UpstreamState::Idle : gWifiBridgeCfg.state;
+        if (status.state != UpstreamState::Idle) {
+            status.lastFailure = gWifiBridgeCfg.lastFailure;
+            const int index = gWifiBridgeCfg.activeIndex;
+            if (wifiBridgeValidNetworkIndex(index)) {
+                memcpy(status.ssid, gWifiBridgeCfg.networks[index].ssid, sizeof(status.ssid));
+            }
+        }
+        if (status.state == UpstreamState::RetryWait) {
+            const int32_t remaining = wifiBridgeTimeUntil(gWifiBridgeCfg.nextRetryMillis, millis());
+            if (remaining > 0) status.retryInMs = static_cast<uint32_t>(remaining);
+        }
+        if (gWifiBridgeCfg.scan != UpstreamScan::Idle &&
+            (status.state == UpstreamState::Idle ||
+             (status.state == UpstreamState::RetryWait && status.retryInMs == 0))) {
+            status.state = UpstreamState::WaitingForScan;
+        }
+        if (status.state == UpstreamState::RetryWait ||
+            (status.state == UpstreamState::WaitingForScan && !gWifiBridgeCfg.applyRequested)) {
+            const int next = wifiBridgeValidNetworkIndex(gWifiBridgeCfg.nextTryIndex)
+                ? gWifiBridgeCfg.nextTryIndex : 0;
+            memcpy(status.retrySsid, gWifiBridgeCfg.networks[next].ssid, sizeof(status.retrySsid));
+        }
     }
+    portEXIT_CRITICAL(&gWifiBridgeMux);
+    return status;
+}
+
+static inline UpstreamStateLabel wifiBridgeStateLabel(UpstreamState state) {
+    switch (state) {
+        case UpstreamState::Disabled:       return {"disabled", "未启用"};
+        case UpstreamState::NoNetworks:     return {"no_networks", "未配置热点"};
+        case UpstreamState::ThermalPaused:  return {"thermal_paused", "过热保护中"};
+        case UpstreamState::WaitingForScan: return {"waiting_for_scan", "等待扫描完成"};
+        case UpstreamState::Connecting:     return {"connecting", "连接中"};
+        case UpstreamState::ObtainingIp:    return {"obtaining_ip", "正在获取 IP"};
+        case UpstreamState::Connected:      return {"connected", "已连接"};
+        case UpstreamState::RetryWait:      return {"retry_wait", "等待重试"};
+        case UpstreamState::Idle:          return {"idle", "准备连接"};
+    }
+    return {"idle", "准备连接"};
+}
+
+static inline const char* wifiBridgeFailureName(UpstreamFailure failure) {
+    switch (failure) {
+        case UpstreamFailure::Disconnect:     return "disconnect";
+        case UpstreamFailure::StartFailed:    return "start_failed";
+        case UpstreamFailure::ConnectTimeout: return "connect_timeout";
+        case UpstreamFailure::DhcpTimeout:    return "dhcp_timeout";
+        case UpstreamFailure::LinkLost:       return "link_lost";
+        case UpstreamFailure::IpLost:         return "ip_lost";
+        case UpstreamFailure::None:          return "none";
+    }
+    return "none";
 }
 
 static inline const char* wifiBridgeNatStatusText() {
     if (gNatEnabled) return "已启用";
-    if (WiFi.status() == WL_CONNECTED) return "待启用";
+    if (WiFi.isConnected()) return "待启用";
     return "未连接上游";
 }
 

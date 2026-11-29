@@ -577,13 +577,18 @@ int main(int argc, char** argv) {
     assert "PC 602B" in ui, "web_ui_fsd PC preset button must show 602B"
     assert "默认 653B" not in ui, "stale 653B label found in web_ui_fsd.h"
     assert 'data-preset="2031"' in ui, "web_ui_fsd must expose the 62-field CN preset"
-    assert "CN 全量 2031B" in ui, "web_ui_fsd CN preset button label drifted"
+    assert "CN 全量 2032B" in ui, "web_ui_fsd CN preset button label drifted"
     assert 'data-preset="1466"' in ui, "web_ui_fsd must keep the 46-field CN preset"
-    assert "CN 旧版 1466B" in ui, "web_ui_fsd CN 1466 button label drifted"
+    assert "CN 旧版 1467B" in ui, "web_ui_fsd CN 1466 button label drifted"
+    assert 'data-preset="defaultnav"' in ui, "web_ui_fsd must expose the default+nav preset"
+    assert "默认+导航增强 1499B" in ui, "web_ui_fsd default+nav button label drifted"
     assert "eu_fsd_allowed_country_codes" in ui, "web_ui_fsd field docs missing CN preset keys"
     mock = (ROOT / "src/fsd_mock.cpp").read_text()
     assert 'strcasecmp(name, "2031")' in mock, "loadPreset must accept the 2031 preset"
     assert 'strcasecmp(name, "cn46")' in mock, "loadPreset must keep the 1466 preset"
+    assert 'strcasecmp(name, "defaultnav")' in mock, "loadPreset must accept default+nav"
+    client = (ROOT / "src/client_config.cpp").read_text()
+    assert 'strcmp(command, "fsd-nav")' in client, "serial console must accept fsd-nav"
 
 
 def check_port_policy() -> None:
@@ -640,24 +645,38 @@ def check_port_policy() -> None:
         assert "dnsReset" in text, f"{path}: missing one-click DNS default reset"
     # Default reset is served from the firmware constants, not duplicated JS.
     assert "dnsReset" in main
-    assert "kTeslaMinAllowV9" in main
-    assert "kTeslaMinBlockV7" in main
-    # hermes is optional: the default v9 stays "no vehicle control"; the UI
-    # checkbox appends it to the end of the current allowlist at runtime.
-    v9 = re.search(r'kTeslaMinAllowV9\s*=\s*"(.*?)";', bridge, re.S)
-    assert v9
-    v9_items = v9.group(1).split()
-    assert "hermes-prd.vn.cloud.tesla.cn" not in v9_items
-    # v9: connman at the head, www.tesla.cn absent, QQ + Aliyun NTP entries.
-    assert v9_items[0] == "connman.vn.cloud.tesla.cn"
-    assert "www.tesla.cn" not in v9_items
-    assert len(v9_items) == 50
+    assert "kTeslaMinAllowV10" in main
+    assert "kTeslaMinBlockV8" in main
+    # hermes is optional: the default v10 stays "no vehicle control"; the UI
+    # checkbox appends only hermes-prd to the end of the current allowlist.
+    v10 = re.search(r'kTeslaMinAllowV10\s*=\s*"(.*?)";', bridge, re.S)
+    assert v10
+    v10_items = v10.group(1).split()
+    assert "hermes-prd.vn.cloud.tesla.cn" not in v10_items
+    for blocked in ("hermes-stream-prd.vn.cloud.tesla.cn",
+                    "hermes-x2-api.prd.vn.cloud.tesla.cn",
+                    "signaling.vn.cloud.tesla.cn"):
+        assert blocked not in v10_items, f"v10 allowlist must not open {blocked}"
+    # v10: connman at the head, www.tesla.cn absent, QQ + Aliyun NTP entries,
+    # plus the four QQ Music domains not covered by qq.com/tencentmusic/bdycdn.
+    assert v10_items[0] == "connman.vn.cloud.tesla.cn"
+    assert "www.tesla.cn" not in v10_items
+    assert len(v10_items) == 54
     for domain in ("qplaycloud.y.qq.com", "y.gtimg.cn", "y.qq.com",
                    "stat6.y.qq.com", "music-file.y.qq.com", "qpic.y.qq.com",
                    "isure6.stream.qqmusic.qq.com",
                    "isure6-stream-qqmusic.a.bdycdn.cn",
+                   "gtimg.com", "aisee.tv", "lrts.me", "myapp.com",
                    "ntp1.aliyun.com", "ntp2.aliyun.com", "ntp3.aliyun.com"):
-        assert domain in v9_items, f"v9 allowlist missing {domain}"
+        assert domain in v10_items, f"v10 allowlist missing {domain}"
+    # Previous v9 stays for migration detection and must not contain the four
+    # newly added QQ Music domains.
+    v9 = re.search(r'kTeslaMinAllowV9\s*=\s*"(.*?)";', bridge, re.S)
+    assert v9
+    v9_items = v9.group(1).split()
+    assert len(v9_items) == 50
+    for domain in ("gtimg.com", "aisee.tv", "lrts.me", "myapp.com"):
+        assert domain not in v9_items
     # Previous v8 stays for migration detection and must not yet contain NTP.
     v8 = re.search(r'kTeslaMinAllowV8\s*=\s*"(.*?)";', bridge, re.S)
     assert v8
@@ -666,24 +685,38 @@ def check_port_policy() -> None:
     assert "ntp1.aliyun.com" not in v8_items
     # Legacy v7 must stay for migration detection.
     assert 'kTeslaMinAllowV7' in bridge
-    b7 = re.search(r'kTeslaMinBlockV7\s*=\s*"(.*?)";', bridge, re.S)
-    assert b7
-    b7_items = b7.group(1).split()
-    assert len(b7_items) == 12
-    for domain in ("assistant-api.prd.cnn1.vn.cloud.tesla.cn",
-                   "telemetry-prd.vn.cloud.tesla.cn",
-                   "hermes-stream-prd.vn.cloud.tesla.cn",
-                   "hermes-prd.vn.cloud.tesla.cn",
+    assert 'kTeslaMinBlockV7' in bridge
+    b8 = re.search(r'kTeslaMinBlockV8\s*=\s*"(.*?)";', bridge, re.S)
+    assert b8
+    b8_items = b8.group(1).split()
+    assert len(b8_items) == 23
+    for domain in ("api-prd.vn.cloud.tesla.cn",
+                   "api-ap-prd.vn.cloud.tesla.cn",
+                   "device-api.prd.cn.vn.cloud.tesla.cn",
+                   "mothership.vn.teslamotors.com",
+                   "mothership.vn.cloud.tesla.cn",
+                   "assistant-api.prd.cnn1.vn.cloud.tesla.cn",
                    "apigateway-x2-trigger.tesla.cn",
+                   "hermes-prd.vn.cloud.tesla.cn",
+                   "hermes-stream-prd.vn.cloud.tesla.cn",
+                   "hermes-x2-api.prd.vn.cloud.tesla.cn",
+                   "signaling.vn.cloud.tesla.cn",
+                   "telemetry-prd.vn.cloud.tesla.cn",
+                   "streaming.vn.cloud.tesla.cn",
+                   "tesla.services.vn.cloud.tesla.cn",
                    "vehicle-files.prd.cnn1.vn.cloud.tesla.cn",
                    "vehicle-files.prd.cn1.vn.cloud.tesla.cn",
+                   "vehicle-files.tesla.cn",
                    "upgrade.vn.cloud.tesla.cn",
+                   "firmware.tesla.cn",
                    "amazonaws.com.cn",
-                   "api-prd.vn.cloud.tesla.cn"):
-        assert domain in b7_items, f"v7 blocklist missing {domain}"
+                   "amazonaws.com",
+                   "tesla-hermes-snapshot-motors.s3.cn-north-1.amazonaws.com.cn",
+                   "tesla-hermes-snapshot-motors.s3.amazonaws.com"):
+        assert domain in b8_items, f"v8 blocklist missing {domain}"
     # hermes must be blocklisted by default but never allowlisted.
-    assert "hermes-prd.vn.cloud.tesla.cn" in b7_items
-    assert "hermes-prd.vn.cloud.tesla.cn" not in v9_items
+    assert "hermes-prd.vn.cloud.tesla.cn" in b8_items
+    assert "hermes-prd.vn.cloud.tesla.cn" not in v10_items
     # Last 5 下发记录 must survive reboot (NVS "cfglog", not a RAM ring).
     mock_src = (ROOT / "src/fsd_mock.cpp").read_text()
     mock_hdr = (ROOT / "include/mod_fsd_mock.h").read_text()
@@ -719,6 +752,15 @@ def check_port_policy() -> None:
     apply_src = re.search(r"function applyHermes\(want\).*?\n\}", manage_ui, re.S)
     assert apply_src and "stripHermes(ta.value)" in apply_src.group(0)
     assert "parts.push(HERMES_DOMAIN)" in apply_src.group(0)
+    # Vehicle control must open ONLY hermes-prd. The X2/stream/signaling
+    # endpoints stay out of the allowlist and remain in the default blocklist.
+    assert "HERMES_DOMAIN='hermes-prd.vn.cloud.tesla.cn'" in manage_ui
+    assert apply_src.group(0).count("push(") == 1
+    for other in ("hermes-stream-prd.vn.cloud.tesla.cn",
+                  "hermes-x2-api.prd.vn.cloud.tesla.cn",
+                  "signaling.vn.cloud.tesla.cn"):
+        assert other not in apply_src.group(0)
+    assert "只放行 hermes-prd" in manage_ui
     # Enabling must temporarily drop hermes from the blacklist; disabling adds
     # it back (default protection restored).
     assert "function applyHermesBlock" in manage_ui
@@ -1179,14 +1221,15 @@ def matches(uri: str) -> bool:
 
 def main() -> None:
     found = payloads()
-    assert len(found) == 6, f"expected 6 payloads, found {len(found)}"
+    assert len(found) == 7, f"expected 7 payloads, found {len(found)}"
     expected = [
         (602, "241cb01b81a2b9c8b9f389a471bcbc94", 20),
         (654, "bd262907ff9fb2709bb54f9d3e78d07d", 22),
         (476, "b61035d9dea38e737fbf8195ccb39f2c", 16),
         (282, "c212a75ca858750ac302093c138991f2", 9),
-        (2031, "f69da5d74c1a4bcae4a6bbdf1128c91a", 62),
-        (1466, "0ea421e01be6b6e8f66a8fb752970bb3", 46),
+        (2032, "c3b384665f0fc775b7f3ab1d34f34ca8", 62),
+        (1467, "ee55a631e690545d9c4a8437ec95f21e", 46),
+        (1499, "5cb1261ebabca0bdbaf03e5ae2c65fa0", 46),
     ]
     for text, (size, digest, fields) in zip(found, expected):
         raw = text.encode("utf-8")
@@ -1195,6 +1238,42 @@ def main() -> None:
         assert len(json.loads(raw)) == fields
         assert b"\n" not in raw and b": " not in raw
         assert f'"{digest}"' in HEADER
+
+    for cn_preset in (found[4], found[5]):
+        assert json.loads(cn_preset).get("autopilot_snapshots") is False, (
+            "CN presets must default autopilot_snapshots to false"
+        )
+
+    default_nav = json.loads(found[6])
+    default_json_early = json.loads(found[1])
+    assert all(default_nav[k] == v for k, v in default_json_early.items()), (
+        "default+nav must keep every default field/value"
+    )
+    for nav_key in (
+        "enable_active_traffic_on_route",
+        "enable_alternative_routes",
+        "enable_navigation_mpp_support",
+        "enable_city_streets_reroute",
+        "enable_latest_map_support",
+        "disable_avoid_uturn",
+        "enable_traffic_light_countdown",
+        "enable_trigger_off_route_reroute",
+        "enable_proactive_reroutes",
+        "route_avoid_construction",
+        "enable_junction_view",
+        "enable_speed_cam_alerts",
+        "enable_voice_guidance_mode_option",
+    ):
+        assert default_nav.get(nav_key) is True, f"default+nav missing {nav_key}"
+    for ap_key in (
+        "autopilot_monarch_enabled",
+        "autopilot_monarch_backup",
+        "autopilot_snapshots",
+        "ulc_without_confirm",
+        "autopilot_telemetry_in_china",
+        "lane_support_system",
+    ):
+        assert ap_key not in default_nav, f"default+nav must not include {ap_key}"
 
     pc_json = json.loads(found[0])
     assert pc_json.get("disable_cabin_camera") is True

@@ -9,19 +9,23 @@ const html = fs.readFileSync(path.join(__dirname, '../include/web_ui_manage.h'),
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-async function loadPage() {
+async function loadPage(upstream = {}) {
   const nodes = new Map();
   const intervals = new Map();
+  const timeouts = new Map();
   const writes = [];
-  const state = { dnsEnable: true, dnsAllow: 'example.com', dnsBlock: 'blocked.example' };
+  const state = { dnsEnable: true, dnsAllow: 'example.com', dnsBlock: 'blocked.example', ...upstream };
   let now = 0;
   let nextTimerId = 0;
   let rejectDisable = false;
+  let statusStalled = false;
+  let statusReads = 0;
   function get(id) {
     if (!nodes.has(id)) {
       nodes.set(id, {
         value: '', textContent: '', style: {}, checked: false, open: false,
         matches: () => false,
+        focus() {},
         showModal() { this.open = true; },
         close() { this.open = false; },
         addEventListener(event, handler) { this['on' + event] = handler; },
@@ -32,17 +36,23 @@ async function loadPage() {
   function response(body, status = 200) {
     return { ok: status === 200, status, text: async () => body };
   }
-  vm.runInNewContext(script, {
+  const context = {
     document: { getElementById: get, querySelectorAll: () => [], addEventListener() {} },
     sessionStorage: { getItem: () => '', setItem() {} },
     performance: { now: () => now },
-    setTimeout() {},
+    AbortController,
+    setTimeout(fn, delay) { timeouts.set(++nextTimerId, { fn, at: now + delay }); return nextTimerId; },
+    clearTimeout(id) { timeouts.delete(id); },
     setInterval(fn, delay) { intervals.set(++nextTimerId, { fn, delay }); return nextTimerId; },
     clearInterval(id) { intervals.delete(id); },
-    async fetch(url) {
+    async fetch(url, options) {
       const { pathname, searchParams } = new URL(url, 'http://device');
       switch (pathname) {
         case '/api/wifi-bridge/status': {
+          ++statusReads;
+          if (statusStalled) {
+            return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(new Error('aborted'))));
+          }
           const reasons = [];
           const allowCount = state.dnsAllow.split(/[\s,;]+/).filter(Boolean).length;
           if (!state.dnsEnable) reasons.push('dns_filter_disabled');
@@ -55,6 +65,7 @@ async function loadPage() {
           writes.push(change);
           if (change.dnsEnable === '0' && rejectDisable) return response('UNAUTH', 403);
           if ('dnsEnable' in change) state.dnsEnable = change.dnsEnable === '1';
+          if ('upstreamEnable' in change) state.upstreamEnable = change.upstreamEnable === '1';
           if ('dnsAllow' in change) state.dnsAllow = change.dnsAllow;
           if ('dnsBlock' in change) state.dnsBlock = change.dnsBlock;
           if (change.dnsReset === 'allow') {
@@ -66,18 +77,31 @@ async function loadPage() {
         case '/api/auth':
           rejectDisable = false;
           return response('test-token');
+        case '/api/scan':
+          return response('{"error":"upstream_connecting"}', 409);
         default:
           assert.fail(`Unexpected URL ${url}`);
       }
     },
-  });
+  };
+  vm.runInNewContext(script, context);
+  const hermes = vm.runInNewContext('({ applyHermes, applyHermesBlock, HERMES_DOMAIN })', context);
   await flush();
   return {
-    get, writes, state,
+    get, writes, state, hermes,
     rejectDisable() { rejectDisable = true; },
-    tick(ms) {
+    stallStatus(stalled) { statusStalled = stalled; },
+    statusReads() { return statusReads; },
+    async refresh() { await vm.runInNewContext('refresh()', context); },
+    tick(ms, interval = 250) {
       now += ms;
-      for (const { fn, delay } of intervals.values()) if (delay === 250) fn();
+      for (const [id, { fn, at }] of timeouts) {
+        if (at <= now) {
+          timeouts.delete(id);
+          fn();
+        }
+      }
+      for (const { fn, delay } of intervals.values()) if (delay === interval) fn();
     },
     toggleDns(enabled) {
       get('dnsEn').checked = enabled;
@@ -175,4 +199,126 @@ test('upstream and list saves are independent and reason banners use saved value
   assert.deepEqual(writes.at(-1), { dnsReset: 'allow' });
   assert.ok(get('dnsEn').checked && get('apInternetWarning').hidden);
   assert.equal(get('dnsAllow').value, 'default.example');
+});
+
+test('hermes vehicle control opens only hermes-prd', async () => {
+  const page = await loadPage();
+  const { get, hermes } = page;
+  const HERMES = 'hermes-prd.vn.cloud.tesla.cn';
+  const STREAM = 'hermes-stream-prd.vn.cloud.tesla.cn';
+  const X2 = 'hermes-x2-api.prd.vn.cloud.tesla.cn';
+  const SIGNALING = 'signaling.vn.cloud.tesla.cn';
+  assert.equal(hermes.HERMES_DOMAIN, HERMES);
+  get('dnsAllow').value = 'qq.com';
+  get('dnsBlock').value = [HERMES, STREAM, X2, SIGNALING].join(' ');
+
+  hermes.applyHermes(true);
+  assert.deepEqual(get('dnsAllow').value.split(' '), ['qq.com', HERMES]);
+  assert.deepEqual(get('dnsBlock').value.split(' '), [STREAM, X2, SIGNALING]);
+
+  hermes.applyHermes(false);
+  assert.deepEqual(get('dnsAllow').value.split(' '), ['qq.com']);
+  assert.deepEqual(get('dnsBlock').value.split(' '), [STREAM, X2, SIGNALING, HERMES]);
+});
+
+test('upstream shows the failing SSID, reason and next retry using the device timer', async () => {
+  const page = await loadPage({
+    upstreamEnable: true,
+    upstreamState: 'retry_wait',
+    upstreamStatus: '等待重试',
+    upstreamSSID: 'PhoneA',
+    upstreamRetrySSID: 'Backup<Wi-Fi>',
+    upstreamRetryInMs: 3000,
+    upstreamFailure: { code: 'disconnect', ssid: 'PhoneA' },
+    upstreamLastReason: 202,
+    upstreamLastReasonText: 'auth_fail',
+    upstreamNetworks: [{ ssid: 'PhoneA', active: true }, { ssid: 'Backup<Wi-Fi>' }],
+  });
+  const { get, state } = page;
+  assert.match(get('bUp').textContent, /等待重试/);
+  assert.match(get('upFailure').textContent, /PhoneA.*认证失败.*202/);
+  assert.match(get('upRetry').textContent, /3 秒后重试「Backup<Wi-Fi>」/);
+  assert.match(get('netRows').innerHTML, /PhoneA.*最近连接异常/);
+  assert.match(get('netRows').innerHTML, /Backup&lt;Wi-Fi&gt;.*等待重试/);
+  assert.doesNotMatch(get('netRows').innerHTML, /连接中/);
+  page.tick(1000, 1000);
+  assert.match(get('upRetry').textContent, /2 秒后重试/);
+  page.tick(1000, 1000);
+  assert.match(get('upRetry').textContent, /1 秒后重试/);
+  assert.equal(page.statusReads(), 1);
+
+  Object.assign(state, {
+    upstreamState: 'connecting',
+    upstreamStatus: '连接中',
+    upstreamSSID: 'Backup<Wi-Fi>',
+    upstreamRetryInMs: null,
+    upstreamRetrySSID: '',
+    upstreamNetworks: [{ ssid: 'PhoneA' }, { ssid: 'Backup<Wi-Fi>', active: true }],
+  });
+  page.tick(1000, 1000);
+  assert.match(get('upRetry').textContent, /确认重试状态/);
+  await flush();
+  assert.equal(page.statusReads(), 2);
+  assert.ok(get('upRetry').hidden);
+  assert.match(get('upFailure').textContent, /PhoneA/);
+  assert.match(get('netRows').innerHTML, /Backup&lt;Wi-Fi&gt;.*连接中/);
+
+  Object.assign(state, { upstreamState: 'obtaining_ip', upstreamStatus: '正在获取 IP' });
+  page.tick(1000, 1000);
+  await flush();
+  assert.match(get('netRows').innerHTML, /Backup&lt;Wi-Fi&gt;.*正在获取 IP/);
+  await get('netScan').onclick();
+  assert.match(get('netMsg').textContent, /正在连接上游 Wi-Fi，请稍后再扫描/);
+
+  Object.assign(state, {
+    upstreamState: 'connected',
+    upstreamStatus: '已连接',
+    upstreamConnected: true,
+    upstreamIP: '192.168.2.34',
+    upstreamSignal: '良好',
+    upstreamFailure: null,
+    upstreamNetworks: [{ ssid: 'PhoneA' }, { ssid: 'Backup<Wi-Fi>', active: true, connected: true }],
+  });
+  await page.refresh();
+  assert.equal(get('upIp').textContent, '192.168.2.34 · 良好');
+  assert.ok(get('upRetry').hidden && get('upFailure').hidden);
+  assert.match(get('netRows').innerHTML, /Backup&lt;Wi-Fi&gt;.*已连接/);
+});
+
+test('upstream shows DHCP timeout or a paused retry without an invented countdown', async () => {
+  const page = await loadPage({
+    upstreamEnable: true,
+    upstreamState: 'waiting_for_scan',
+    upstreamStatus: '等待扫描完成',
+    upstreamRetrySSID: 'PhoneA',
+    upstreamRetryInMs: null,
+    upstreamFailure: { code: 'dhcp_timeout', ssid: 'PhoneA' },
+    upstreamNetworks: [{ ssid: 'PhoneA', active: true }],
+  });
+  const { get, state } = page;
+  assert.match(get('upFailure').textContent, /获取 IP 地址超时/);
+  assert.match(get('upRetry').textContent, /扫描完成后自动连接「PhoneA」/);
+  Object.assign(state, {
+    upstreamState: 'thermal_paused',
+    upstreamStatus: '过热保护中',
+    upstreamRetrySSID: '',
+    upstreamFailure: null,
+  });
+  await page.refresh();
+  assert.match(get('upRetry').textContent, /降温后自动恢复/);
+  assert.ok(get('upFailure').hidden);
+
+  Object.assign(state, {
+    upstreamState: 'retry_wait', upstreamStatus: '等待重试', upstreamRetryInMs: 15000,
+  });
+  await page.refresh();
+  page.stallStatus(true);
+  const blockedRefresh = page.refresh();
+  page.tick(5000, 1000);
+  await blockedRefresh;
+  assert.match(get('bUp').textContent, /状态暂不可用/);
+  assert.doesNotMatch(get('upRetry').textContent, /秒后/);
+  page.stallStatus(false);
+  await page.refresh();
+  assert.match(get('upRetry').textContent, /15 秒后/);
 });

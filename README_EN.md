@@ -19,7 +19,7 @@ This firmware turns an ESP32 or ESP32-S3 into a dedicated **Wi-Fi Bridge + DNS F
 Each environment produces two files in the repository root:
 
 - **`<env>_v1.4.35.bin`** — merged binary (bootloader + partitions + app) for first-time USB flashing at `0x0`.
-- **`<env>_v1.4.35_ota.bin`** — app-only binary for Web OTA upload or GitHub Releases pull updates.
+- **`<env>_v1.4.35_ota.bin`** — app-only binary for manual upload through the web management page.
 
 | Environment | Target | Merged Binary | Notes |
 |---|---|---|---|

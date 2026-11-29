@@ -63,9 +63,11 @@ def check_static_contracts() -> None:
     assert "[env:esp32]" not in pio and "[env:esp32s3-waveshare]" not in pio, "CAN-only envs must be removed"
     assert "DNSServer" not in MAIN_SRC and "driver/twai.h" not in MAIN_SRC and "canTask" not in MAIN_SRC
     assert "WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N" in MAIN_SRC, "SoftAP should drop legacy 802.11b"
-    assert "strcmp(gDnsFilterCfg.blocklist, kTeslaMinBlockV6) == 0" in BRIDGE_SRC, "v6 blocklist must migrate to v7"
-    assert "strcmp(gDnsFilterCfg.allowlist, kTeslaMinAllowV8) == 0" in BRIDGE_SRC, "v8 allowlist must migrate to v9"
-    assert "kTeslaMinAllowV9);" in BRIDGE_SRC, "migration must land on the v9 allowlist"
+    assert "strcmp(gDnsFilterCfg.blocklist, kTeslaMinBlockV6) == 0" in BRIDGE_SRC, "v6 blocklist must migrate to v8"
+    assert "strcmp(gDnsFilterCfg.blocklist, kTeslaMinBlockV7) == 0" in BRIDGE_SRC, "v7 blocklist must migrate to v8"
+    assert "strcmp(gDnsFilterCfg.allowlist, kTeslaMinAllowV8) == 0" in BRIDGE_SRC, "v8 allowlist must migrate to v10"
+    assert "strcmp(gDnsFilterCfg.allowlist, kTeslaMinAllowV9) == 0" in BRIDGE_SRC, "v9 allowlist must migrate to v10"
+    assert "kTeslaMinAllowV10);" in BRIDGE_SRC, "migration must land on the v10 allowlist"
 
     s3_cfg = (ROOT / "sdkconfig.esp32s3-waveshare-wifi").read_text()
     for needle in (
@@ -134,11 +136,14 @@ struct String : std::string {
 
 enum wl_status_t { WL_IDLE_STATUS = 0, WL_NO_SSID_AVAIL = 1, WL_CONNECTED = 3, WL_CONNECT_FAILED = 4, WL_CONNECTION_LOST = 5, WL_DISCONNECTED = 6 };
 enum { WIFI_SCAN_RUNNING = -1, WIFI_SCAN_FAILED = -2 };
+#define ESP_IDF_VERSION_MAJOR 6
 enum {
-    WIFI_REASON_ASSOC_EXPIRE = 4,
+    WIFI_REASON_AUTH_EXPIRE = 2,
+    WIFI_REASON_DISASSOC_DUE_TO_INACTIVITY = 4,
     WIFI_REASON_ASSOC_LEAVE = 8,
     WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT = 15,
     WIFI_REASON_GROUP_KEY_UPDATE_TIMEOUT = 16,
+    WIFI_REASON_STA_LEAVING = 36,
     WIFI_REASON_BEACON_TIMEOUT = 200,
     WIFI_REASON_NO_AP_FOUND = 201,
     WIFI_REASON_AUTH_FAIL = 202,
@@ -147,6 +152,9 @@ enum {
     WIFI_REASON_CONNECTION_FAIL = 205,
     WIFI_REASON_AP_TSF_RESET = 206,
     WIFI_REASON_ROAMING = 207,
+    WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY = 210,
+    WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD = 211,
+    WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD = 212,
 };
 enum {
     ARDUINO_EVENT_WIFI_STA_GOT_IP = 1,
@@ -157,7 +165,11 @@ enum {
 struct arduino_event_t {
     int event_id = 0;
     struct {
-        struct { uint8_t reason = 0; } wifi_sta_disconnected;
+        struct {
+            uint8_t ssid[32] = {};
+            uint8_t ssid_len = 0;
+            uint8_t reason = 0;
+        } wifi_sta_disconnected;
     } event_info;
 };
 typedef enum { WIFI_SECOND_CHAN_NONE = 0 } wifi_second_chan_t;
@@ -227,74 +239,61 @@ struct FakeWiFi {
     int16_t scanState = WIFI_SCAN_FAILED;
     uint8_t apStations = 0;
     int disconnectCalls = 0;
+    int scanCalls = 0;
+    bool scanAccepted = true;
+    bool connectAccepted = true;
     mutable int ssidCalls = 0;
     std::vector<BeginCall> begins;
     void (*eventCb)(arduino_event_t*) = nullptr;
 
-    wl_status_t status() const { return st; }
+    struct FakeSta {
+        bool begin() const { return true; }
+        bool connected() const;
+        bool connect(const char* ssid, const char* pass, int32_t ch);
+    } STA;
+
+    bool isConnected() const { return st == WL_CONNECTED; }
     String SSID() const { ++ssidCalls; return String(curSsid); }
     int16_t scanComplete() const { return scanState; }
+    void setScanActiveMinTime(uint32_t) {}
+    int16_t scanNetworks(bool, bool, bool, uint32_t, uint8_t) {
+        ++scanCalls;
+        scanState = scanAccepted ? WIFI_SCAN_RUNNING : WIFI_SCAN_FAILED;
+        return scanState;
+    }
     uint8_t softAPgetStationNum() const { return apStations; }
     void disconnect(bool = false, bool = false) {
         ++disconnectCalls;
-        if (st == WL_CONNECTED) st = WL_DISCONNECTED;
+        st = WL_DISCONNECTED;
     }
-    void begin(const char* ssid, const char* pass = nullptr, int32_t ch = 0) {
-        begins.push_back({ssid ? ssid : "", pass ? pass : "", ch, gNowMs});
-    }
+    void disconnectAsync(bool off, bool erase) { disconnect(off, erase); }
     void onEvent(void (*cb)(arduino_event_t*)) { eventCb = cb; }
 } WiFi;
+
+bool FakeWiFi::FakeSta::connected() const { return WiFi.st == WL_CONNECTED || WiFi.st == WL_IDLE_STATUS; }
+bool FakeWiFi::FakeSta::connect(const char* ssid, const char* pass, int32_t ch) {
+    WiFi.begins.push_back({ssid, pass ? pass : "", ch, gNowMs});
+    return WiFi.connectAccepted;
+}
 
 typedef int portMUX_TYPE;
 static portMUX_TYPE gWifiBridgeMux = 0;
 #define portENTER_CRITICAL(x) do { (void)(x); } while (0)
 #define portEXIT_CRITICAL(x) do { (void)(x); } while (0)
 
-static constexpr uint32_t UPSTREAM_RETRY_THROTTLED_MS = 60000;
-static constexpr uint32_t UPSTREAM_CONNECT_TIMEOUT_MS = 12000;
-static constexpr uint32_t UPSTREAM_FAST_RETRY_DELAY_MS = 2000;
-static constexpr uint8_t  MAX_UPSTREAM_NETWORKS = 10;
-static constexpr uint32_t kUpstreamBackoffMs[] = { 3000, 8000, 15000, 30000, 60000, 120000, 300000 };
-static constexpr uint8_t  kUpstreamBackoffSteps = sizeof(kUpstreamBackoffMs) / sizeof(kUpstreamBackoffMs[0]);
-
-struct SavedUpstreamNetwork {
-    char ssid[33] = {};
-    char pass[65] = {};
-    uint8_t lastChannel = 0;
-};
-struct UpstreamWiFiConfig {
-    bool enabled = false;
-    SavedUpstreamNetwork networks[MAX_UPSTREAM_NETWORKS];
-    uint8_t networkCount = 0;
-    int8_t activeIndex = -1;
-    uint8_t nextTryIndex = 0;
-    volatile bool applyRequested = false;
-    uint32_t lastAttemptMillis = 0;
-    uint32_t connectStartMillis = 0;
-    uint32_t nextRetryMillis = 0;
-    uint32_t lastConnectedSyncMillis = 0;
-    uint8_t consecutiveFailures = 0;
-    int8_t preferredIndex = -1;
-    bool connecting = false;
-    bool wasConnected = false;
-    bool fastRetryPending = false;
-    bool usedChannelHint = false;
-    volatile bool pendingDisconnectEvent = false;
-    volatile bool pendingGotIpEvent = false;
-    volatile uint8_t lastDisconnectReason = 0;
-    volatile uint32_t connectSuccessCount = 0;
-    volatile uint32_t disconnectCount = 0;
-    volatile uint32_t apClientJoinCount = 0;
-    volatile uint32_t apClientLeaveCount = 0;
-};
-static UpstreamWiFiConfig gWifiBridgeCfg;
 '''
 
 TESTS = r'''
-static void fireDisconnect(uint8_t reason) {
+static void fireDisconnect(uint8_t reason, const char* ssid = nullptr) {
     arduino_event_t ev;
     ev.event_id = ARDUINO_EVENT_WIFI_STA_DISCONNECTED;
-    ev.event_info.wifi_sta_disconnected.reason = reason;
+    auto& info = ev.event_info.wifi_sta_disconnected;
+    info.reason = reason;
+    if (ssid) {
+        assert(strlen(ssid) <= sizeof(info.ssid));
+        info.ssid_len = static_cast<uint8_t>(strlen(ssid));
+        memcpy(info.ssid, ssid, info.ssid_len);
+    }
     wifiBridgeOnEvent(&ev);
 }
 
@@ -304,7 +303,7 @@ int main() {
     assert(Preferences::booleans.at("ub_init"));
     assert(publishedDnsConfigs.size() == 1);
     assert(publishedDnsConfigs.back().enabled);
-    assert(std::strcmp(publishedDnsConfigs.back().allowlist, kTeslaMinAllowV9) == 0);
+    assert(std::strcmp(publishedDnsConfigs.back().allowlist, kTeslaMinAllowV10) == 0);
 
     Preferences::booleans["ub_dnsEn"] = false;
     Preferences::strings["ub_allow"] = "custom.example";
@@ -326,6 +325,9 @@ int main() {
     assert(wifiBridgeDnsRuleCount(manyRules.c_str()) == 256);
 
     // 1. Add 3 networks and test preferredIndex maintenance on removal.
+    assert(wifiBridgeGetStatus().state == UpstreamState::Disabled);
+    wifiBridgeSetEnabled(true);
+    assert(wifiBridgeGetStatus().state == UpstreamState::NoNetworks);
     assert(wifiBridgeAddOrUpdateNetwork("HomeA", "pass1111", true, "fsd-esp32"));
     assert(wifiBridgeAddOrUpdateNetwork("PhoneB", "pass2222", true, "fsd-esp32"));
     assert(wifiBridgeAddOrUpdateNetwork("OfficeC", "pass3333", true, "fsd-esp32"));
@@ -340,62 +342,82 @@ int main() {
 
     // Re-add second network for state-machine tests: [PhoneB, BackupD].
     assert(wifiBridgeAddOrUpdateNetwork("BackupD", "pass4444", true, "fsd-esp32"));
-    gWifiBridgeCfg.enabled = true;
     gWifiBridgeCfg.preferredIndex = 0;
 
-    // 2. Apply starts connecting to PhoneB; must NOT abort at 3 s..11.9 s (slow DHCP).
+    // 2. Applying credentials waits for the active manual scan, then tries the preferred SSID.
     gNowMs = 1000;
+    serviceUpstreamWiFi();
+    assert(WiFi.begins.empty());  // config saved by the management task before apply
+    assert(wifiBridgeStartScan() == UpstreamScanResult::Started);
+    assert(wifiBridgeStartScan() == UpstreamScanResult::AlreadyRunning);
+    assert(wifiBridgeScanResult() == WIFI_SCAN_RUNNING);
+    const int beforeApply = WiFi.disconnectCalls;
     wifiBridgeRequestApply();
-    serviceUpstreamWiFi("fsd-esp32");
+    serviceUpstreamWiFi();
+    assert(WiFi.begins.empty() && WiFi.disconnectCalls == beforeApply);
+    assert(wifiBridgeGetStatus().state == UpstreamState::WaitingForScan);
+    WiFi.scanState = WIFI_SCAN_FAILED;
+    serviceUpstreamWiFi();
+    assert(WiFi.disconnectCalls == beforeApply);  // applying from idle does not cancel STA
     assert(WiFi.begins.size() == 1);
     assert(WiFi.begins[0].ssid == "PhoneB" && WiFi.begins[0].channel == 0);
-    assert(gWifiBridgeCfg.connecting);
+    assert(wifiBridgeGetStatus().state == UpstreamState::Connecting);
+    assert(wifiBridgeStartScan() == UpstreamScanResult::Connecting);
+    assert(WiFi.scanCalls == 1);
 
-    // Voluntary ASSOC_LEAVE while connecting must NOT abort the attempt.
-    fireDisconnect(WIFI_REASON_ASSOC_LEAVE);
+    // Reject local disconnects and delayed results from a different SSID.
+    fireDisconnect(WIFI_REASON_ASSOC_LEAVE, "PhoneB");
+    fireDisconnect(WIFI_REASON_STA_LEAVING);
+    fireDisconnect(WIFI_REASON_AUTH_FAIL, "OfficeC");
+    WiFi.st = WL_IDLE_STATUS;
     gNowMs = 4500;  // 3.5 s elapsed — previously aborted at 3 s!
-    serviceUpstreamWiFi("fsd-esp32");
+    serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 1);
-    assert(gWifiBridgeCfg.connecting);
+    assert(wifiBridgeGetStatus().state == UpstreamState::ObtainingIp);
+    assert(wifiBridgeGetStatus().lastFailure.kind == UpstreamFailure::None);
 
     gNowMs = 12999;  // 11.999 s elapsed — still waiting for DHCP
-    serviceUpstreamWiFi("fsd-esp32");
+    serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 1);
 
-    // 3. Connect succeeds at t=13000 ms (before timeout if within window -> test connect!).
-    gNowMs = 12500;
+    // 3. An IPv4 address makes the station usable and resets failure state.
+    gNowMs = 13000;
     WiFi.st = WL_CONNECTED;
     WiFi.curSsid = "PhoneB";
     gFakeChannel = 11;
     const int ssidBefore = WiFi.ssidCalls;
-    serviceUpstreamWiFi("fsd-esp32");
-    assert(!gWifiBridgeCfg.connecting && gWifiBridgeCfg.wasConnected);
+    serviceUpstreamWiFi();
+    assert(wifiBridgeGetStatus().state == UpstreamState::Connected);
     assert(gWifiBridgeCfg.networks[0].lastChannel == 11);
     assert(gWifiBridgeCfg.consecutiveFailures == 0);
     assert(WiFi.ssidCalls == ssidBefore + 1);
     // Subsequent 10 ms ticks while connected must NOT poll WiFi.SSID() until 5 s elapses.
-    gNowMs = 12510;
-    serviceUpstreamWiFi("fsd-esp32");
-    gNowMs = 17499;
-    serviceUpstreamWiFi("fsd-esp32");
+    gNowMs = 13010;
+    serviceUpstreamWiFi();
+    gNowMs = 17999;
+    serviceUpstreamWiFi();
     assert(WiFi.ssidCalls == ssidBefore + 1);
-    gNowMs = 17500;
-    serviceUpstreamWiFi("fsd-esp32");
+    gNowMs = 18000;
+    serviceUpstreamWiFi();
     assert(WiFi.ssidCalls == ssidBefore + 2);
 
     // 4. Transient BEACON_TIMEOUT while connected -> 2 s fast retry on SAME SSID + ch 11.
     WiFi.st = WL_DISCONNECTED;
     gNowMs = 20000;
-    fireDisconnect(WIFI_REASON_BEACON_TIMEOUT);
-    serviceUpstreamWiFi("fsd-esp32");
+    fireDisconnect(WIFI_REASON_BEACON_TIMEOUT, "PhoneB");
+    serviceUpstreamWiFi();
     assert(gDnsFilter.clearCalls >= 1);
     assert(gWifiBridgeCfg.fastRetryPending);
-    assert(gWifiBridgeCfg.nextRetryMillis == 22000);
+    auto upstream = wifiBridgeGetStatus();
+    assert(upstream.state == UpstreamState::RetryWait && upstream.retryInMs == 2000);
+    assert(upstream.lastFailure.reason == WIFI_REASON_BEACON_TIMEOUT);
+    assert(strcmp(upstream.retrySsid, "PhoneB") == 0);
     gNowMs = 21999;
-    serviceUpstreamWiFi("fsd-esp32");
+    serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 1);
+    assert(wifiBridgeGetStatus().retryInMs == 1);
     gNowMs = 22000;
-    serviceUpstreamWiFi("fsd-esp32");
+    serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 2);
     assert(WiFi.begins[1].ssid == "PhoneB" && WiFi.begins[1].channel == 11);
 
@@ -403,48 +425,137 @@ int main() {
     //    and after second failure enforces >= 60 s AP-client protection backoff.
     WiFi.apStations = 1;
     gNowMs = 23000;
-    fireDisconnect(WIFI_REASON_NO_AP_FOUND);
-    serviceUpstreamWiFi("fsd-esp32");
+    fireDisconnect(WIFI_REASON_NO_AP_FOUND, "PhoneB");
+    serviceUpstreamWiFi();
     assert(gWifiBridgeCfg.networks[0].lastChannel == 0);
     assert(gWifiBridgeCfg.consecutiveFailures == 1);
-    assert(gWifiBridgeCfg.nextRetryMillis == 23000 + 3000);  // first failure = 3 s
+    upstream = wifiBridgeGetStatus();
+    assert(upstream.retryInMs == 3000);  // first failure
+    assert(strcmp(upstream.retrySsid, "BackupD") == 0);
+    assert(strcmp(upstream.lastFailure.ssid, "PhoneB") == 0);
 
     // Async scan running pauses retry even past deadline.
-    WiFi.scanState = WIFI_SCAN_RUNNING;
+    assert(wifiBridgeStartScan() == UpstreamScanResult::Started);
     gNowMs = 30000;
-    serviceUpstreamWiFi("fsd-esp32");
+    serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 2);
+    assert(wifiBridgeGetStatus().state == UpstreamState::WaitingForScan);
+    assert(strcmp(wifiBridgeGetStatus().retrySsid, "BackupD") == 0);
 
     // Scan finishes -> retries BackupD; fails with AUTH_FAIL -> >= 60 s throttle with AP client.
     WiFi.scanState = WIFI_SCAN_FAILED;
-    serviceUpstreamWiFi("fsd-esp32");
+    serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 3);
     assert(WiFi.begins[2].ssid == "BackupD" && WiFi.begins[2].channel == 0);
     gNowMs = 31000;
-    fireDisconnect(WIFI_REASON_AUTH_FAIL);
-    serviceUpstreamWiFi("fsd-esp32");
+    fireDisconnect(WIFI_REASON_AUTH_FAIL, "BackupD");
+    serviceUpstreamWiFi();
     assert(gWifiBridgeCfg.consecutiveFailures == 2);
-    assert(gWifiBridgeCfg.nextRetryMillis == 31000 + 60000);
+    assert(wifiBridgeGetStatus().retryInMs == 60000);
+    assert(wifiBridgeGetStatus().lastFailure.reason == WIFI_REASON_AUTH_FAIL);
 
     // 6. Connect timeout (12 s) cleanly aborts a stalled DHCP attempt.
     gNowMs = 91000;
-    serviceUpstreamWiFi("fsd-esp32");
+    serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 4);
-    assert(gWifiBridgeCfg.connecting);
+    assert(wifiBridgeGetStatus().state == UpstreamState::Connecting);
+    assert(strcmp(wifiBridgeGetStatus().lastFailure.ssid, "BackupD") == 0);
     const int discBefore = WiFi.disconnectCalls;
+    WiFi.apStations = 0;
+    WiFi.st = WL_IDLE_STATUS;
     gNowMs = 91000 + UPSTREAM_CONNECT_TIMEOUT_MS;
-    serviceUpstreamWiFi("fsd-esp32");
-    assert(!gWifiBridgeCfg.connecting);
+    serviceUpstreamWiFi();
+    upstream = wifiBridgeGetStatus();
+    assert(upstream.state == UpstreamState::RetryWait && upstream.retryInMs == 15000);
+    assert(upstream.lastFailure.kind == UpstreamFailure::DhcpTimeout && upstream.lastFailure.reason == 0);
     assert(WiFi.disconnectCalls == discBefore + 1);
+    ++gNowMs;
+    fireDisconnect(WIFI_REASON_ASSOC_LEAVE, "PhoneB");
+    fireDisconnect(WIFI_REASON_STA_LEAVING, "PhoneB");
+    fireDisconnect(WIFI_REASON_AUTH_FAIL, "PhoneB");
+    serviceUpstreamWiFi();
+    upstream = wifiBridgeGetStatus();
+    assert(upstream.retryInMs == 14999 && gWifiBridgeCfg.consecutiveFailures == 3);
+    assert(upstream.lastFailure.kind == UpstreamFailure::DhcpTimeout && upstream.disconnectCount == 3);
 
-    // 7. Backoff math checks.
+    // 7. Immediate driver rejection uses the real backoff, even if its deadline wraps to zero.
+    WiFi.scanAccepted = false;
+    assert(wifiBridgeStartScan() == UpstreamScanResult::Failed);
+    WiFi.connectAccepted = false;
+    gNowMs = UINT32_MAX - 2999;
+    wifiBridgeRequestApply();
+    serviceUpstreamWiFi();
+    upstream = wifiBridgeGetStatus();
+    assert(upstream.state == UpstreamState::RetryWait && upstream.retryInMs == 3000);
+    assert(upstream.lastFailure.kind == UpstreamFailure::StartFailed);
+    assert(gWifiBridgeCfg.nextRetryMillis == 0);
+    const size_t starts = WiFi.begins.size();
+    WiFi.connectAccepted = true;
+    gNowMs = UINT32_MAX;
+    serviceUpstreamWiFi();
+    assert(WiFi.begins.size() == starts && wifiBridgeGetStatus().retryInMs == 1);
+    gNowMs = 0;
+    serviceUpstreamWiFi();
+    assert(WiFi.begins.size() == starts + 1 && WiFi.begins.back().ssid == "BackupD");
+    gNowMs = 12000;
+    serviceUpstreamWiFi();
+    assert(wifiBridgeGetStatus().lastFailure.kind == UpstreamFailure::ConnectTimeout);
+
+    // 8. Thermal protection suspends an existing retry and resumes on the preferred network.
+    gThermalProtect = true;
+    serviceUpstreamWiFi();
+    upstream = wifiBridgeGetStatus();
+    assert(upstream.state == UpstreamState::ThermalPaused && upstream.retryInMs == 0 && !upstream.retrySsid[0]);
+    gNowMs = 500000;
+    serviceUpstreamWiFi();
+    assert(WiFi.begins.size() == starts + 1);
+    gThermalProtect = false;
+    serviceUpstreamWiFi();
+    assert(WiFi.begins.size() == starts + 2 && WiFi.begins.back().ssid == "PhoneB");
+    WiFi.st = WL_CONNECTED;
+    WiFi.curSsid = "PhoneB";
+    serviceUpstreamWiFi();
+    assert(wifiBridgeGetStatus().lastFailure.kind == UpstreamFailure::None);
+
+    // 9. Recover IPv4 without reconnecting if DHCP returns during the grace interval.
+    WiFi.st = WL_IDLE_STATUS;
+    serviceUpstreamWiFi();
+    assert(wifiBridgeGetStatus().lastFailure.kind == UpstreamFailure::IpLost);
+    assert(wifiBridgeGetStatus().retryInMs == 2000);
+    WiFi.st = WL_CONNECTED;
+    ++gNowMs;
+    serviceUpstreamWiFi();
+    assert(wifiBridgeGetStatus().state == UpstreamState::Connected && WiFi.begins.size() == starts + 2);
+
+    // 10. With no driver event, a lost link still retries the same SSID on its known channel.
+    WiFi.st = WL_DISCONNECTED;
+    serviceUpstreamWiFi();
+    upstream = wifiBridgeGetStatus();
+    assert(upstream.lastFailure.kind == UpstreamFailure::LinkLost && upstream.retryInMs == 2000);
+    gNowMs += 2000;
+    serviceUpstreamWiFi();
+    assert(WiFi.begins.size() == starts + 3 && WiFi.begins.back().ssid == "PhoneB");
+    assert(WiFi.begins.back().channel == gFakeChannel);
+    wifiBridgeSetEnabled(false);
+    wifiBridgeRequestApply();
+    serviceUpstreamWiFi();
+    assert(wifiBridgeGetStatus().state == UpstreamState::Disabled);
+    assert(wifiBridgeGetStatus().lastFailure.kind == UpstreamFailure::None);
+
+    // Backoff policy and status code mappings.
     assert(wifiBridgeComputeBackoffMs(0, false, false) == 3000);
     assert(wifiBridgeComputeBackoffMs(1, false, false) == 8000);
     assert(wifiBridgeComputeBackoffMs(1, true, false) == 60000);
     assert(wifiBridgeComputeBackoffMs(0, false, true) == 60000);
     assert(wifiBridgeComputeBackoffMs(99, false, false) == 300000);
+    assert(strcmp(wifiBridgeDisconnectReasonText(WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD), "security_mismatch") == 0);
+    assert(strcmp(wifiBridgeDisconnectReasonText(WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD), "signal_too_weak") == 0);
+    assert(strcmp(wifiBridgeDisconnectReasonText(250), "other") == 0);
+    assert(strcmp(wifiBridgeFailureName(UpstreamFailure::DhcpTimeout), "dhcp_timeout") == 0);
+    assert(strcmp(wifiBridgeStateLabel(UpstreamState::RetryWait).name, "retry_wait") == 0);
+    assert(strcmp(wifiBridgeStateLabel(UpstreamState::ObtainingIp).text, "正在获取 IP") == 0);
 
-    // 8. Per-core CPU% & RAM% math checks (rounding, clamping, stuck-idle guard).
+    // Per-core CPU% & RAM% math checks (rounding, clamping, stuck-idle guard).
     assert(sysStatsComputeUsagePct(0, 0, false) == 0.0f);
     assert(sysStatsComputeUsagePct(0, 2000000ULL, true) == 0.0f);
     assert(sysStatsComputeUsagePct(0, 2000000ULL, false) == 100.0f);
@@ -487,20 +598,35 @@ def main() -> None:
         "static inline int wifiBridgeFindNetwork(",
         "static inline bool wifiBridgeAddOrUpdateNetwork(",
         "static inline bool wifiBridgeRemoveNetwork(",
-        "static inline bool wifiBridgeHasCredentials(",
+        "static inline bool wifiBridgeValidNetworkIndex(",
+        "static inline bool wifiBridgeIsConnecting(",
+        "static inline bool wifiBridgeIsInactive(",
         "static inline bool wifiBridgeIsTransientDisconnect(",
+        "static inline const char* wifiBridgeDisconnectReasonText(",
         "static inline uint32_t wifiBridgeComputeBackoffMs(",
         "static inline void wifiBridgeOnEvent(",
-        "static inline int wifiBridgeSelectNextNetworkIndex(",
+        "static inline UpstreamScanResult wifiBridgeStartScan(",
+        "static inline int16_t wifiBridgeScanResult(",
+        "static inline void wifiBridgeServiceScan(",
+        "static inline int32_t wifiBridgeTimeUntil(",
+        "static inline void wifiBridgeScheduleRetry(",
         "static inline void wifiBridgeStartConnect(",
+        "static inline void wifiBridgeSetEnabled(",
         "static inline void wifiBridgeRequestApply(",
+        "static inline void wifiBridgeResetConnection(",
         "static inline void wifiBridgeApplyConfig(",
+        "static inline void wifiBridgeServiceConnected(",
         "static inline void serviceUpstreamWiFi(",
+        "static inline UpstreamStatus wifiBridgeGetStatus(",
+        "static inline UpstreamStateLabel wifiBridgeStateLabel(",
+        "static inline const char* wifiBridgeFailureName(",
         "static inline size_t wifiBridgeDnsRuleCount(",
     ]
-    extracted = "\n".join(extract_function(BRIDGE_SRC, s) for s in signatures)
+    declarations = BRIDGE_SRC[BRIDGE_SRC.index("static constexpr uint32_t UPSTREAM_RETRY_THROTTLED_MS"):
+                              BRIDGE_SRC.index("static bool               gNatEnabled")]
+    extracted = declarations + "\n".join(extract_function(BRIDGE_SRC, s) for s in signatures)
     load_signature = "static inline void wifiBridgeLoadConfig("
-    extracted += "\n" + BRIDGE_SRC[BRIDGE_SRC.index("static const char* kTeslaMinAllowV9"):
+    extracted += "\n" + BRIDGE_SRC[BRIDGE_SRC.index("static const char* kTeslaMinAllowV10"):
                                     BRIDGE_SRC.index(load_signature)]
     extracted += extract_function(BRIDGE_SRC, load_signature)
     sys_stats_src = (ROOT / "include/mod_sys_stats.h").read_text()
