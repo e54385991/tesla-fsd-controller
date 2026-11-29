@@ -35,6 +35,7 @@
 #include <type_traits>
 
 #include "fsd_payload.h"
+#include "mem_alloc.h"
 #include "mod_client_config.h"
 #include "mod_dns.h"
 
@@ -119,7 +120,9 @@ State gState;
 SemaphoreHandle_t gStateMutex = nullptr;
 bool gActive = false;
 
-Hit gHits[kRecentHitCapacity];
+// Cold diagnostic rings allocated PSRAM-first in begin() (safe internal-RAM
+// fallback when PSRAM is absent), saving 9,584 B of permanent internal BSS.
+Hit* gHits = nullptr;
 size_t gHitCount = 0;
 size_t gHitWrite = 0;
 portMUX_TYPE gHitMux = portMUX_INITIALIZER_UNLOCKED;
@@ -165,7 +168,7 @@ SemaphoreHandle_t gNvsLogMutex = nullptr;
 
 void recordTimelineHit(const Hit& hit);
 
-Handshake gHandshakes[kHandshakeCapacity];
+Handshake* gHandshakes = nullptr;
 size_t gHandshakeCount = 0;
 size_t gHandshakeWrite = 0;
 portMUX_TYPE gHandshakeMux = portMUX_INITIALIZER_UNLOCKED;
@@ -179,7 +182,7 @@ char gLastHandshakeCipher[48] = {};
 char gLastHandshakeAlpn[16] = {};
 char gLastHandshakeError[64] = {};
 
-LastResponse gLastResponse;
+LastResponse* gLastResponse = nullptr;
 portMUX_TYPE gLastResponseMux = portMUX_INITIALIZER_UNLOCKED;
 
 vprintf_like_t gPreviousLog = nullptr;
@@ -192,6 +195,17 @@ struct ProxyJob {
     Capture capture;
     bool observe = false;
 };
+
+ProxyJob* allocProxyJob() {
+    void* mem = mem_alloc::psramPreferCalloc(1, sizeof(ProxyJob));
+    return mem ? new (mem) ProxyJob() : nullptr;
+}
+
+void freeProxyJob(ProxyJob* job) {
+    if (!job) return;
+    job->~ProxyJob();
+    mem_alloc::psramPreferFree(job);
+}
 
 portMUX_TYPE gProxyMux = portMUX_INITIALIZER_UNLOCKED;
 QueueHandle_t gProxyQueue = nullptr;
@@ -549,22 +563,26 @@ void updateLatestHandshake(const Hit& hit) {
     char first[80] = {};
     snprintf(first, sizeof(first), "%.7s %.70s", hit.method, path);
     portENTER_CRITICAL(&gHandshakeMux);
-    for (size_t age = 0; age < gHandshakeCount; ++age) {
-        const size_t index = (gHandshakeWrite + kHandshakeCapacity - 1 - age) % kHandshakeCapacity;
-        Handshake& handshake = gHandshakes[index];
-        if (strcmp(handshake.event, "handshake_ok") != 0) continue;
-        if (host[0] && !handshake.sni[0]) strlcpy(handshake.sni, host, sizeof(handshake.sni));
-        if (!handshake.firstRequest[0]) strlcpy(handshake.firstRequest, first, sizeof(handshake.firstRequest));
-        break;
+    if (gHandshakes) {
+        for (size_t age = 0; age < gHandshakeCount; ++age) {
+            const size_t index = (gHandshakeWrite + kHandshakeCapacity - 1 - age) % kHandshakeCapacity;
+            Handshake& handshake = gHandshakes[index];
+            if (strcmp(handshake.event, "handshake_ok") != 0) continue;
+            if (host[0] && !handshake.sni[0]) strlcpy(handshake.sni, host, sizeof(handshake.sni));
+            if (!handshake.firstRequest[0]) strlcpy(handshake.firstRequest, first, sizeof(handshake.firstRequest));
+            break;
+        }
     }
     portEXIT_CRITICAL(&gHandshakeMux);
 }
 
 void recordHit(const Hit& hit, const char* responseBody) {
     portENTER_CRITICAL(&gHitMux);
-    gHits[gHitWrite] = hit;
-    gHitWrite = (gHitWrite + 1) % kRecentHitCapacity;
-    if (gHitCount < kRecentHitCapacity) ++gHitCount;
+    if (gHits) {
+        gHits[gHitWrite] = hit;
+        gHitWrite = (gHitWrite + 1) % kRecentHitCapacity;
+        if (gHitCount < kRecentHitCapacity) ++gHitCount;
+    }
     if (strcmp(hit.kind, "OBSERVE") == 0) ++gObserveTotal;
     else if (strcmp(hit.kind, "FLOW") == 0) ++gFlowTotal;
     else ++gHitTotal;
@@ -575,16 +593,18 @@ void recordHit(const Hit& hit, const char* responseBody) {
     // list but must not overwrite the last HIT/OBSERVE body.
     if (strcmp(hit.kind, "FLOW") != 0) {
         portENTER_CRITICAL(&gLastResponseMux);
-        strlcpy(gLastResponse.kind, hit.kind, sizeof(gLastResponse.kind));
-        gLastResponse.status = hit.status;
-        strlcpy(gLastResponse.ctype, hit.respCtype, sizeof(gLastResponse.ctype));
-        strlcpy(gLastResponse.md5, hit.md5, sizeof(gLastResponse.md5));
-        gLastResponse.bytes = hit.bytes;
-        const size_t length = responseBody ? strlen(responseBody) : 0;
-        const size_t copy = length < sizeof(gLastResponse.body) - 1
-            ? length : sizeof(gLastResponse.body) - 1;
-        if (copy) memcpy(gLastResponse.body, responseBody, copy);
-        gLastResponse.body[copy] = '\0';
+        if (gLastResponse) {
+            strlcpy(gLastResponse->kind, hit.kind, sizeof(gLastResponse->kind));
+            gLastResponse->status = hit.status;
+            strlcpy(gLastResponse->ctype, hit.respCtype, sizeof(gLastResponse->ctype));
+            strlcpy(gLastResponse->md5, hit.md5, sizeof(gLastResponse->md5));
+            gLastResponse->bytes = hit.bytes;
+            const size_t length = responseBody ? strlen(responseBody) : 0;
+            const size_t copy = length < sizeof(gLastResponse->body) - 1
+                ? length : sizeof(gLastResponse->body) - 1;
+            if (copy) memcpy(gLastResponse->body, responseBody, copy);
+            gLastResponse->body[copy] = '\0';
+        }
         portEXIT_CRITICAL(&gLastResponseMux);
     }
 
@@ -1547,14 +1567,14 @@ void proxyWorkerTask(void*) {
         if (job == nullptr) break;  // shutdown sentinel
 
         char* respBody = job->observe
-            ? static_cast<char*>(malloc(kLastResponseCapacity))
+            ? static_cast<char*>(mem_alloc::psramPreferMalloc(kLastResponseCapacity))
             : nullptr;
         const int fd = httpd_req_to_sockfd(job->req);
         bool closeConn = false;
         forwardRequest(job->req, job->capture, job->hit,
                        respBody, respBody ? kLastResponseCapacity : 0, closeConn);
         recordHit(job->hit, respBody);
-        free(respBody);
+        mem_alloc::psramPreferFree(respBody);
 
         if (closeConn && fd >= 0) {
             // Half-close RX before returning the socket to httpd's select() so
@@ -1562,7 +1582,7 @@ void proxyWorkerTask(void*) {
             shutdown(fd, SHUT_RD);
         }
         httpd_req_async_handler_complete(job->req);
-        delete job;
+        freeProxyJob(job);
 
         portENTER_CRITICAL(&gProxyMux);
         if (gProxyInFlight > 0) --gProxyInFlight;
@@ -1578,12 +1598,14 @@ void proxyWorkerTask(void*) {
 // Offload upstream reverse-proxy I/O off the 443 httpd task so /feature_configuration
 // and new TLS handshakes on other sockets are never blocked by upstream latency.
 esp_err_t dispatchForward(httpd_req_t* request, Hit& hit, Capture& capture, bool observe) {
-    char* localResp = observe ? static_cast<char*>(malloc(kLastResponseCapacity)) : nullptr;
+    char* localResp = observe
+        ? static_cast<char*>(mem_alloc::psramPreferMalloc(kLastResponseCapacity))
+        : nullptr;
     bool closeConnection = false;
     if (fastRejectForward(request, capture, hit,
                           localResp, localResp ? kLastResponseCapacity : 0, closeConnection)) {
         recordHit(hit, localResp);
-        free(localResp);
+        mem_alloc::psramPreferFree(localResp);
         return closeConnection ? ESP_FAIL : ESP_OK;
     }
 
@@ -1599,24 +1621,24 @@ esp_err_t dispatchForward(httpd_req_t* request, Hit& hit, Capture& capture, bool
             discardRequestBody(request, 8192);
             sendProxyError(request, hit, localResp, 503, "proxy_busy");
             recordHit(hit, localResp);
-            free(localResp);
+            mem_alloc::psramPreferFree(localResp);
             return ESP_FAIL;
         }
-        auto* job = new (std::nothrow) ProxyJob;
+        auto* job = allocProxyJob();
         if (!job) {
             discardRequestBody(request, 8192);
             finishJsonError(request, hit, localResp, 500, "{\"error\":\"no_memory\"}");
             recordHit(hit, localResp);
-            free(localResp);
+            mem_alloc::psramPreferFree(localResp);
             return ESP_FAIL;
         }
         httpd_req_t* asyncReq = nullptr;
         if (httpd_req_async_handler_begin(request, &asyncReq) != ESP_OK) {
-            delete job;
+            freeProxyJob(job);
             discardRequestBody(request, 8192);
             sendProxyError(request, hit, localResp, 503, "async_unavailable");
             recordHit(hit, localResp);
-            free(localResp);
+            mem_alloc::psramPreferFree(localResp);
             return ESP_FAIL;
         }
         job->req = asyncReq;
@@ -1638,11 +1660,11 @@ esp_err_t dispatchForward(httpd_req_t* request, Hit& hit, Capture& capture, bool
             recordHit(hit, localResp);
             if (fd >= 0) shutdown(fd, SHUT_RD);
             httpd_req_async_handler_complete(asyncReq);
-            delete job;
-            free(localResp);
+            freeProxyJob(job);
+            mem_alloc::psramPreferFree(localResp);
             return ESP_OK;
         }
-        free(localResp);
+        mem_alloc::psramPreferFree(localResp);
         return ESP_OK;
     }
 
@@ -1650,7 +1672,7 @@ esp_err_t dispatchForward(httpd_req_t* request, Hit& hit, Capture& capture, bool
     forwardRequest(request, capture, hit,
                    localResp, localResp ? kLastResponseCapacity : 0, closeConnection);
     recordHit(hit, localResp);
-    free(localResp);
+    mem_alloc::psramPreferFree(localResp);
     return closeConnection ? ESP_FAIL : ESP_OK;
 }
 
@@ -1758,7 +1780,7 @@ void noteHandshakeFailure(const char* error) {
 
     // Count every attempt, but add at most one ring entry per second unless
     // the error text changes, so a retrying car cannot evict handshake_ok.
-    if (newFailure || newMessage) {
+    if (gHandshakes && (newFailure || newMessage)) {
         Handshake& handshake = gHandshakes[gHandshakeWrite];
         handshake = Handshake{};
         strlcpy(handshake.event, "handshake_failed", sizeof(handshake.event));
@@ -1808,7 +1830,7 @@ void noteHandshakeError(const esp_tls_t* tls) {
     const uint32_t now = millis();
     portENTER_CRITICAL(&gHandshakeMux);
     const bool recent = gHandshakeFail > 0 && (now - gLastHandshakeFailMs <= 1000);
-    if (recent && gHandshakeCount > 0) {
+    if (gHandshakes && recent && gHandshakeCount > 0) {
         const size_t latest = (gHandshakeWrite + kHandshakeCapacity - 1) % kHandshakeCapacity;
         Handshake& entry = gHandshakes[latest];
         if (strcmp(entry.event, "handshake_failed") == 0) {
@@ -1941,16 +1963,18 @@ void noteHandshake(const esp_tls_t* tls) {
     strlcpy(gLastHandshakeCipher, cipher, sizeof(gLastHandshakeCipher));
     strlcpy(gLastHandshakeAlpn, alpn, sizeof(gLastHandshakeAlpn));
 
-    Handshake& handshake = gHandshakes[gHandshakeWrite];
-    handshake = Handshake{};
-    strlcpy(handshake.event, "handshake_ok", sizeof(handshake.event));
-    strlcpy(handshake.ts, ts, sizeof(handshake.ts));
-    strlcpy(handshake.client, client, sizeof(handshake.client));
-    strlcpy(handshake.tls, version, sizeof(handshake.tls));
-    strlcpy(handshake.cipher, cipher, sizeof(handshake.cipher));
-    strlcpy(handshake.alpn, alpn, sizeof(handshake.alpn));
-    gHandshakeWrite = (gHandshakeWrite + 1) % kHandshakeCapacity;
-    if (gHandshakeCount < kHandshakeCapacity) ++gHandshakeCount;
+    if (gHandshakes) {
+        Handshake& handshake = gHandshakes[gHandshakeWrite];
+        handshake = Handshake{};
+        strlcpy(handshake.event, "handshake_ok", sizeof(handshake.event));
+        strlcpy(handshake.ts, ts, sizeof(handshake.ts));
+        strlcpy(handshake.client, client, sizeof(handshake.client));
+        strlcpy(handshake.tls, version, sizeof(handshake.tls));
+        strlcpy(handshake.cipher, cipher, sizeof(handshake.cipher));
+        strlcpy(handshake.alpn, alpn, sizeof(handshake.alpn));
+        gHandshakeWrite = (gHandshakeWrite + 1) % kHandshakeCapacity;
+        if (gHandshakeCount < kHandshakeCapacity) ++gHandshakeCount;
+    }
     portEXIT_CRITICAL(&gHandshakeMux);
 }
 
@@ -1958,6 +1982,18 @@ void begin() {
     gStateMutex = xSemaphoreCreateMutex();
     if (!gStateMutex) return;
     if (!gNvsLogMutex) gNvsLogMutex = xSemaphoreCreateMutex();
+
+    if (!gHits) {
+        gHits = static_cast<Hit*>(mem_alloc::psramPreferCalloc(kRecentHitCapacity, sizeof(Hit)));
+    }
+    if (!gHandshakes) {
+        gHandshakes = static_cast<Handshake*>(
+            mem_alloc::psramPreferCalloc(kHandshakeCapacity, sizeof(Handshake)));
+    }
+    if (!gLastResponse) {
+        gLastResponse = static_cast<LastResponse*>(
+            mem_alloc::psramPreferCalloc(1, sizeof(LastResponse)));
+    }
 
     // Older firmware persisted hit/handshake JSONL here. Logs are RAM-only
     // now, so reclaim that space for payload storage.
@@ -2126,7 +2162,7 @@ esp_err_t handleRequest(httpd_req_t* request) {
         return ESP_FAIL;
     }
 
-    char* body = static_cast<char*>(malloc(kPayloadCapacity));
+    char* body = static_cast<char*>(mem_alloc::psramPreferMalloc(kPayloadCapacity));
     if (!body) {
         const char* errorBody = "{\"error\":\"no_memory\"}";
         finishJsonError(request, hit, nullptr, 500, errorBody);
@@ -2166,7 +2202,7 @@ esp_err_t handleRequest(httpd_req_t* request) {
     strlcpy(hit.respCtype, "application/json", sizeof(hit.respCtype));
     copyPrintable(reinterpret_cast<const uint8_t*>(body), bytes, hit.respHead, sizeof(hit.respHead));
     recordHit(hit, body);
-    free(body);
+    mem_alloc::psramPreferFree(body);
     if (result == ESP_OK && triggerAutoOff) {
         client_config::scheduleAutoOff();
     }
@@ -2395,10 +2431,10 @@ void clearHits() {
     gHitTotal = 0;
     gObserveTotal = 0;
     gFlowTotal = 0;
-    memset(gHits, 0, sizeof(gHits));
+    if (gHits) memset(gHits, 0, sizeof(Hit) * kRecentHitCapacity);
     portEXIT_CRITICAL(&gHitMux);
     portENTER_CRITICAL(&gLastResponseMux);
-    gLastResponse = LastResponse{};
+    if (gLastResponse) *gLastResponse = LastResponse{};
     portEXIT_CRITICAL(&gLastResponseMux);
 }
 
@@ -2416,7 +2452,7 @@ void clearHandshakes() {
     gLastHandshakeCipher[0] = '\0';
     gLastHandshakeAlpn[0] = '\0';
     gLastHandshakeError[0] = '\0';
-    memset(gHandshakes, 0, sizeof(gHandshakes));
+    if (gHandshakes) memset(gHandshakes, 0, sizeof(Handshake) * kHandshakeCapacity);
     portEXIT_CRITICAL(&gHandshakeMux);
 }
 
@@ -2529,10 +2565,10 @@ void appendStatusJson(Print& out) {
     out.print(",\"error\":\""); jsonEscape(out, hsError); out.print("\"");
     out.print("}");
 
-    auto* last = new (std::nothrow) LastResponse;
+    auto* last = static_cast<LastResponse*>(mem_alloc::psramPreferCalloc(1, sizeof(LastResponse)));
     if (last) {
         portENTER_CRITICAL(&gLastResponseMux);
-        *last = gLastResponse;
+        if (gLastResponse) *last = *gLastResponse;
         portEXIT_CRITICAL(&gLastResponseMux);
         out.print(",\"lastResponse\":{");
         out.print("\"kind\":\""); jsonEscape(out, last->kind); out.print("\"");
@@ -2543,7 +2579,7 @@ void appendStatusJson(Print& out) {
         out.print(",\"body\":\""); jsonEscape(out, last->body); out.print("\"");
         out.print("}");
     }
-    delete last;
+    mem_alloc::psramPreferFree(last);
 
     constexpr size_t kStatusRecentLimit = 3;
     out.print(",\"recent\":[");
@@ -2579,7 +2615,7 @@ void appendStatusJson(Print& out) {
 // 0 = newest. Keeps peak heap low on status polls and log downloads.
 static bool readRecentHit(size_t index, Hit& out) {
     portENTER_CRITICAL(&gHitMux);
-    if (index >= gHitCount) {
+    if (!gHits || index >= gHitCount) {
         portEXIT_CRITICAL(&gHitMux);
         return false;
     }
@@ -2591,7 +2627,7 @@ static bool readRecentHit(size_t index, Hit& out) {
 
 static bool readRecentHandshake(size_t index, Handshake& out) {
     portENTER_CRITICAL(&gHandshakeMux);
-    if (index >= gHandshakeCount) {
+    if (!gHandshakes || index >= gHandshakeCount) {
         portEXIT_CRITICAL(&gHandshakeMux);
         return false;
     }
@@ -2699,7 +2735,7 @@ void appendTimelineJsonl(Print& out) {
 size_t recentHits(Hit* out, size_t capacity) {
     if (!out || capacity == 0) return 0;
     portENTER_CRITICAL(&gHitMux);
-    const size_t count = gHitCount < capacity ? gHitCount : capacity;
+    const size_t count = gHits ? (gHitCount < capacity ? gHitCount : capacity) : 0;
     for (size_t i = 0; i < count; ++i) {
         const size_t index = (gHitWrite + kRecentHitCapacity - 1 - i) % kRecentHitCapacity;
         out[i] = gHits[index];
@@ -2711,7 +2747,7 @@ size_t recentHits(Hit* out, size_t capacity) {
 size_t recentHandshakes(Handshake* out, size_t capacity) {
     if (!out || capacity == 0) return 0;
     portENTER_CRITICAL(&gHandshakeMux);
-    const size_t count = gHandshakeCount < capacity ? gHandshakeCount : capacity;
+    const size_t count = gHandshakes ? (gHandshakeCount < capacity ? gHandshakeCount : capacity) : 0;
     for (size_t i = 0; i < count; ++i) {
         const size_t index = (gHandshakeWrite + kHandshakeCapacity - 1 - i) % kHandshakeCapacity;
         out[i] = gHandshakes[index];

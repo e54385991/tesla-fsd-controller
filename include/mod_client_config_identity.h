@@ -13,17 +13,27 @@
 #include <mbedtls/oid.h>
 #include <mbedtls/x509_crt.h>
 #include <nvs.h>
+#include <memory>
+#include <new>
 
 namespace client_config {
 
-struct Identity {
+// Full NVS blob layout ("identity") kept 100% stable for persistence compat.
+// Only adminToken/clientToken are retained in RAM after loadIdentity() since
+// 443 TLS uses the static flash certificate in fsd_tls_identity.h (saves 1,152 B BSS).
+struct IdentityBlob {
     char certificate[768];
     char privateKey[384];
     char adminToken[65];
     char clientToken[65];
 };
 
-static Identity identity{};
+struct IdentityTokens {
+    char adminToken[65];
+    char clientToken[65];
+};
+
+static IdentityTokens identity{};
 
 #if ESP_IDF_VERSION_MAJOR < 6
 static int fillRandom(void*, unsigned char* buffer, size_t size) {
@@ -40,7 +50,7 @@ static void generateSecret(char (&token)[65]) {
     }
 }
 
-static bool generateIdentity() {
+static bool generateIdentity(IdentityBlob& blob) {
     mbedtls_pk_context key;
     mbedtls_x509write_cert certificate;
     mbedtls_pk_init(&key);
@@ -78,10 +88,10 @@ static bool generateIdentity() {
         mbedtls_x509write_crt_set_key_usage(&certificate, MBEDTLS_X509_KU_DIGITAL_SIGNATURE) == 0 &&
         mbedtls_x509write_crt_set_extension(&certificate, MBEDTLS_OID_SUBJECT_ALT_NAME,
             sizeof(MBEDTLS_OID_SUBJECT_ALT_NAME) - 1, 0, names, sizeof(names)) == 0 &&
-        mbedtls_x509write_crt_pem(&certificate, reinterpret_cast<uint8_t*>(identity.certificate),
-            sizeof(identity.certificate)) == 0 &&
-        mbedtls_pk_write_key_pem(&key, reinterpret_cast<uint8_t*>(identity.privateKey),
-            sizeof(identity.privateKey)) == 0;
+        mbedtls_x509write_crt_pem(&certificate, reinterpret_cast<uint8_t*>(blob.certificate),
+            sizeof(blob.certificate)) == 0 &&
+        mbedtls_pk_write_key_pem(&key, reinterpret_cast<uint8_t*>(blob.privateKey),
+            sizeof(blob.privateKey)) == 0;
 #else
     const bool ok =
         mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) == 0 &&
@@ -93,34 +103,46 @@ static bool generateIdentity() {
         mbedtls_x509write_crt_set_key_usage(&certificate, MBEDTLS_X509_KU_DIGITAL_SIGNATURE) == 0 &&
         mbedtls_x509write_crt_set_extension(&certificate, MBEDTLS_OID_SUBJECT_ALT_NAME,
             MBEDTLS_OID_SIZE(MBEDTLS_OID_SUBJECT_ALT_NAME), 0, names, sizeof(names)) == 0 &&
-        mbedtls_x509write_crt_pem(&certificate, reinterpret_cast<uint8_t*>(identity.certificate),
-            sizeof(identity.certificate), fillRandom, nullptr) == 0 &&
-        mbedtls_pk_write_key_pem(&key, reinterpret_cast<uint8_t*>(identity.privateKey),
-            sizeof(identity.privateKey)) == 0;
+        mbedtls_x509write_crt_pem(&certificate, reinterpret_cast<uint8_t*>(blob.certificate),
+            sizeof(blob.certificate), fillRandom, nullptr) == 0 &&
+        mbedtls_pk_write_key_pem(&key, reinterpret_cast<uint8_t*>(blob.privateKey),
+            sizeof(blob.privateKey)) == 0;
 #endif
 
     mbedtls_x509write_crt_free(&certificate);
     mbedtls_pk_free(&key);
     if (ok) {
-        generateSecret(identity.adminToken);
-        generateSecret(identity.clientToken);
+        generateSecret(blob.adminToken);
+        generateSecret(blob.clientToken);
     }
     return ok;
 }
 
 static bool loadIdentity(nvs_handle_t storage) {
-    size_t length = sizeof(identity);
-    const esp_err_t error = nvs_get_blob(storage, "identity", &identity, &length);
+    std::unique_ptr<IdentityBlob> blob(new (std::nothrow) IdentityBlob{});
+    if (!blob) return false;
+    size_t length = sizeof(*blob);
+    const esp_err_t error = nvs_get_blob(storage, "identity", blob.get(), &length);
     if (error == ESP_ERR_NVS_NOT_FOUND) {
-        return generateIdentity() &&
-            nvs_set_blob(storage, "identity", &identity, sizeof(identity)) == ESP_OK &&
-            nvs_commit(storage) == ESP_OK;
+        if (!generateIdentity(*blob) ||
+            nvs_set_blob(storage, "identity", blob.get(), sizeof(*blob)) != ESP_OK ||
+            nvs_commit(storage) != ESP_OK) {
+            return false;
+        }
+        memcpy(identity.adminToken, blob->adminToken, sizeof(identity.adminToken));
+        memcpy(identity.clientToken, blob->clientToken, sizeof(identity.clientToken));
+        return true;
     }
-    return error == ESP_OK && length == sizeof(identity) &&
-        memchr(identity.certificate, '\0', sizeof(identity.certificate)) && identity.certificate[0] &&
-        memchr(identity.privateKey, '\0', sizeof(identity.privateKey)) && identity.privateKey[0] &&
-        identity.adminToken[64] == '\0' && identity.clientToken[64] == '\0' &&
-        strlen(identity.adminToken) == 64 && strlen(identity.clientToken) == 64;
+    const bool ok = error == ESP_OK && length == sizeof(*blob) &&
+        memchr(blob->certificate, '\0', sizeof(blob->certificate)) && blob->certificate[0] &&
+        memchr(blob->privateKey, '\0', sizeof(blob->privateKey)) && blob->privateKey[0] &&
+        blob->adminToken[64] == '\0' && blob->clientToken[64] == '\0' &&
+        strlen(blob->adminToken) == 64 && strlen(blob->clientToken) == 64;
+    if (ok) {
+        memcpy(identity.adminToken, blob->adminToken, sizeof(identity.adminToken));
+        memcpy(identity.clientToken, blob->clientToken, sizeof(identity.clientToken));
+    }
+    return ok;
 }
 
 }  // namespace client_config

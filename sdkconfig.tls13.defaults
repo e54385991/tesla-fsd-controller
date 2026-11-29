@@ -55,6 +55,14 @@ CONFIG_LWIP_IPV4_NAPT=y
 # CONFIG_FMB_COMM_MODE_TCP_EN is not set
 # CONFIG_FMB_MDNS_INTEGRATION_ENABLE is not set
 
+# ── mDNS: AP+STA only, custom allocator prefers PSRAM with internal fallback ──
+CONFIG_MDNS_MAX_INTERFACES=2
+CONFIG_MDNS_MAX_SERVICES=4
+CONFIG_MDNS_MEMORY_CUSTOM_IMPL=y
+# CONFIG_MDNS_ENABLE_CONSOLE_CLI is not set
+# CONFIG_MDNS_ENABLE_BROWSE is not set
+# CONFIG_MDNS_PREDEF_NETIF_ETH is not set
+
 # ── TLS: negotiate TLS 1.2 or TLS 1.3 (TeslaDG matches this: min TLS1_2,
 #    max unbounded). mbedTLS 3.6 has no TLS 1.0/1.1 options; 1.2 is the floor.
 # The FSD mock needs the HTTPS server component for the 443 vehicle listener;

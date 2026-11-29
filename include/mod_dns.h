@@ -73,8 +73,10 @@ void dnsIpBlockerGetStats(uint32_t* outDrops, uint32_t* outCacheCount, uint32_t*
 #include <lwip/sockets.h>
 #include <cctype>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <strings.h>
+#include "mem_alloc.h"
 
 // FSD payload interception (TeslaDG dns_sink.py parity): answer these exact
 // host rules with the ESP32 AP address instead of forwarding upstream.
@@ -163,7 +165,7 @@ class DNSWhitelistServer {
     uint8_t  primaryFailStreak_ = 0;
     struct sockaddr_in lastClientAddr_ = {};
     bool started_ = false;
-    DNSBlockedDomainStatEntry blockedDomains_[kDnsBlockedDomainCapacity];
+    DNSBlockedDomainStatEntry* blockedDomains_ = nullptr;
     size_t blockedDomainCount_ = 0;
     uint32_t totalBlockedCount_ = 0;
     mutable uint32_t cacheHits_ = 0;
@@ -172,6 +174,7 @@ class DNSWhitelistServer {
     mutable uint32_t forwardTimeouts_ = 0;
     mutable uint32_t rebindCount_ = 0;
 
+    bool ensureBlockedDomainsStorage();
     bool openUpstreamSocket();
     void sendRawReply(const uint8_t* data, size_t length);
     String normalizeDomain(const String& domain) const;
@@ -425,12 +428,45 @@ volatile uint32_t gDnsApNetHost = 0x09090900u;   // default 9.9.9.0/24
 volatile uint32_t gDnsApMaskHost = 0xFFFFFF00u;
 volatile uint8_t  gDnsIpPolicyMode = 0;          // 0=Off, 1=BlocklistIps, 2=StrictAllowIps
 
+// Compact 160-bit rule fingerprint (replaces two 3072 B static BSS snapshots).
+struct RuleFingerprint {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    uint32_t len = 0;
+    bool valid = false;
+
+    bool operator==(const RuleFingerprint& o) const {
+        return valid == o.valid && len == o.len && h1 == o.h1 && h2 == o.h2;
+    }
+};
+
+RuleFingerprint computeRuleFingerprint(const char* rules) {
+    RuleFingerprint fp;
+    fp.valid = true;
+    const char* s = (rules != nullptr) ? rules : "";
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    uint32_t n = 0;
+    while (s[n] != '\0') {
+        const uint8_t b = static_cast<uint8_t>(s[n]);
+        h1 ^= b;
+        h1 *= 1099511628211ULL;
+        h2 = (h2 * 1315423911ULL) ^
+             (static_cast<uint64_t>(b) + 0x517cc1b727220a95ULL + (h2 << 6) + (h2 >> 2));
+        ++n;
+    }
+    fp.h1 = h1;
+    fp.h2 = h2;
+    fp.len = n;
+    return fp;
+}
+
 portMUX_TYPE gDnsIpPolicyMux = portMUX_INITIALIZER_UNLOCKED;
 CachedIpEntry gBlockedIps[kBlockedIpCapacity];
 size_t gBlockedIpCount = 0;
 volatile bool gBlockedTableDirty = false;
-char gBlocklistSnapshot[kDnsRuleBufSize] = {};
-char gAllowlistSnapshot[kDnsRuleBufSize] = {};
+RuleFingerprint gBlocklistFp = {};
+RuleFingerprint gAllowlistFp = {};
 uint32_t gLastBlockResolveAtSeconds = 0;
 uint32_t gLastFullRefreshAtSeconds = 0;
 size_t gNextBlockResolveRuleIndex = 0;
@@ -725,10 +761,6 @@ bool hasRules(const char* rules) {
     return false;
 }
 
-bool snapshotMatches(const char* rules, const char* snapshot) {
-    return strcmp(rules == nullptr ? "" : rules, snapshot == nullptr ? "" : snapshot) == 0;
-}
-
 void clearEntries(CachedIpEntry* entries, size_t capacity, size_t& count) {
     for (size_t i = 0; i < capacity; ++i) {
         entries[i] = CachedIpEntry{};
@@ -882,10 +914,11 @@ size_t buildStagingFiltered(const char* allowlistRules, const char* blocklistRul
 
 // Caller holds gDnsIpPolicyMux. Overwrites gBlockedIps with staging in a
 // single short pass — hook sees either the coherent old set or the coherent
-// new set, never empty. strncpy (not String) because malloc inside a critical
-// section is unsafe (not interrupt-reentrant).
-void applyStagingLocked(size_t stagingCount, const char* allowlistRules,
-                        const char* blocklistRules, uint32_t nowSeconds) {
+// new set, never empty. Stores 160-bit fingerprints instead of 6 KB strings
+// so critical-section duration stays O(stagingCount).
+void applyStagingLocked(size_t stagingCount, const RuleFingerprint& allowFp,
+                        const RuleFingerprint& blockFp, bool blocklistHasContent,
+                        uint32_t nowSeconds) {
     size_t oldCount = gBlockedIpCount;
     for (size_t i = 0; i < stagingCount; ++i) {
         gBlockedIps[i] = gStagingIps[i];
@@ -894,17 +927,11 @@ void applyStagingLocked(size_t stagingCount, const char* allowlistRules,
         gBlockedIps[i] = CachedIpEntry{};
     }
     gBlockedIpCount = stagingCount;
-    gBlockedTableDirty = (stagingCount > 0 || (blocklistRules != nullptr && blocklistRules[0] != '\0'));
+    gBlockedTableDirty = (stagingCount > 0 || blocklistHasContent);
     if (stagingCount > gIpCachePeakCount) gIpCachePeakCount = (uint32_t)stagingCount;
 
-    memset(gBlocklistSnapshot, 0, sizeof(gBlocklistSnapshot));
-    if (blocklistRules != nullptr) {
-        strncpy(gBlocklistSnapshot, blocklistRules, sizeof(gBlocklistSnapshot) - 1);
-    }
-    memset(gAllowlistSnapshot, 0, sizeof(gAllowlistSnapshot));
-    if (allowlistRules != nullptr) {
-        strncpy(gAllowlistSnapshot, allowlistRules, sizeof(gAllowlistSnapshot) - 1);
-    }
+    gBlocklistFp = blockFp;
+    gAllowlistFp = allowFp;
     gLastBlockResolveAtSeconds = nowSeconds;
     gLastFullRefreshAtSeconds = nowSeconds;
     gNextBlockResolveRuleIndex = 0;
@@ -974,6 +1001,21 @@ void dnsGetFsdRedirectStats(uint32_t* total, char* lastDomain, size_t capacity) 
 }
 
 // ── DNSWhitelistServer member definitions ────────────────────────────────────
+bool DNSWhitelistServer::ensureBlockedDomainsStorage() {
+    if (blockedDomains_ != nullptr) return true;
+    auto* storage = static_cast<DNSBlockedDomainStatEntry*>(
+        mem_alloc::psramPreferCalloc(kDnsBlockedDomainCapacity, sizeof(DNSBlockedDomainStatEntry)));
+    if (!storage) return false;
+    portENTER_CRITICAL(&gDnsBlockedLogMux);
+    if (blockedDomains_ == nullptr) {
+        blockedDomains_ = storage;
+        storage = nullptr;
+    }
+    portEXIT_CRITICAL(&gDnsBlockedLogMux);
+    if (storage != nullptr) mem_alloc::psramPreferFree(storage);
+    return true;
+}
+
 bool DNSWhitelistServer::openUpstreamSocket() {
     if (upstreamSock_ >= 0) return true;
     int s = socket(AF_INET, SOCK_DGRAM, 0);
@@ -1019,6 +1061,7 @@ bool DNSWhitelistServer::begin(uint16_t port) {
     }
     fcntl(s, F_SETFL, O_NONBLOCK);
     listenSock_ = s;
+    ensureBlockedDomainsStorage();
     openUpstreamSocket();
     started_ = true;
     return true;
@@ -1166,25 +1209,28 @@ bool DNSWhitelistServer::isAllowedDomain(const DNSFilterConfig& cfg, const Strin
 void DNSWhitelistServer::logBlockedRequest(const char* normalizedDomain) {
     if (normalizedDomain == nullptr || normalizedDomain[0] == '\0') return;
 
+    ensureBlockedDomainsStorage();
     uint32_t blockedAtUptimeSeconds = millis() / 1000;
 
     portENTER_CRITICAL(&gDnsBlockedLogMux);
-    bool found = false;
-    for (size_t i = 0; i < blockedDomainCount_; ++i) {
-        if (strcmp(normalizedDomain, blockedDomains_[i].domain) == 0) {
-            ++blockedDomains_[i].count;
-            blockedDomains_[i].lastBlockedAtUptimeSeconds = blockedAtUptimeSeconds;
-            found = true;
-            break;
+    if (blockedDomains_ != nullptr) {
+        bool found = false;
+        for (size_t i = 0; i < blockedDomainCount_; ++i) {
+            if (strcmp(normalizedDomain, blockedDomains_[i].domain) == 0) {
+                ++blockedDomains_[i].count;
+                blockedDomains_[i].lastBlockedAtUptimeSeconds = blockedAtUptimeSeconds;
+                found = true;
+                break;
+            }
         }
-    }
 
-    if (!found && blockedDomainCount_ < kDnsBlockedDomainCapacity) {
-        DNSBlockedDomainStatEntry entry = {};
-        strlcpy(entry.domain, normalizedDomain, sizeof(entry.domain));
-        entry.count = 1;
-        entry.lastBlockedAtUptimeSeconds = blockedAtUptimeSeconds;
-        blockedDomains_[blockedDomainCount_++] = entry;
+        if (!found && blockedDomainCount_ < kDnsBlockedDomainCapacity) {
+            DNSBlockedDomainStatEntry entry = {};
+            strlcpy(entry.domain, normalizedDomain, sizeof(entry.domain));
+            entry.count = 1;
+            entry.lastBlockedAtUptimeSeconds = blockedAtUptimeSeconds;
+            blockedDomains_[blockedDomainCount_++] = entry;
+        }
     }
     ++totalBlockedCount_;
     portEXIT_CRITICAL(&gDnsBlockedLogMux);
@@ -1391,7 +1437,7 @@ void DNSWhitelistServer::cacheAllowedAddressesFromResponse(const char* domain, c
 size_t DNSWhitelistServer::copyBlockedDomains(DNSBlockedDomainStatEntry* dest, size_t maxEntries, uint32_t& totalBlockedCount) {
     portENTER_CRITICAL(&gDnsBlockedLogMux);
     totalBlockedCount = totalBlockedCount_;
-    if (dest == nullptr || maxEntries == 0) {
+    if (dest == nullptr || maxEntries == 0 || blockedDomains_ == nullptr) {
         portEXIT_CRITICAL(&gDnsBlockedLogMux);
         return 0;
     }
@@ -1421,8 +1467,10 @@ size_t DNSWhitelistServer::copyBlockedDomains(DNSBlockedDomainStatEntry* dest, s
 
 void DNSWhitelistServer::clearBlockedRequests() {
     portENTER_CRITICAL(&gDnsBlockedLogMux);
-    for (size_t i = 0; i < kDnsBlockedDomainCapacity; ++i) {
-        blockedDomains_[i] = DNSBlockedDomainStatEntry{};
+    if (blockedDomains_ != nullptr) {
+        for (size_t i = 0; i < kDnsBlockedDomainCapacity; ++i) {
+            blockedDomains_[i] = DNSBlockedDomainStatEntry{};
+        }
     }
     blockedDomainCount_ = 0;
     totalBlockedCount_ = 0;
@@ -1592,21 +1640,57 @@ bool DNSWhitelistServer::processNextRequest(const DNSFilterConfig& cfg, bool ups
     rules = cfg;
     const uint32_t epoch = gDnsRulesEpoch;
     portEXIT_CRITICAL(&gDnsAllowMux);
-    const DNSFilterConfig& currentRules = rules;
+    const bool allowed = isAllowedDomainCstr(rules, domainBuf, domainLen);
 #else
-    // Refresh the task-local rule snapshot only when config generation bumps
-    // (zero lock/copy overhead on the hot path, zero torn reads across cores).
-    static DNSFilterConfig rulesSnapshot;
-    static uint32_t cachedGen = 0;
-    if (cachedGen != gDnsFilterCfgGen) {
+    // Refresh the task-local compact rule snapshot only when config generation
+    // bumps (zero lock/copy overhead on the hot path, zero torn reads across
+    // cores, and ~1.3 KB exact-fit storage instead of 6,145 B fixed BSS).
+    struct CompactRuleSnap {
+        char* buf = nullptr;
+        size_t cap = 0;
+        size_t blockOff = 0;
+        bool enabled = false;
+        uint32_t gen = 0;
+        ~CompactRuleSnap() { std::free(buf); }
+    };
+    static CompactRuleSnap snap;
+    if (snap.gen != gDnsFilterCfgGen) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            portENTER_CRITICAL(&gDnsFilterCfgMux);
+            const size_t allowLen = strlen(cfg.allowlist);
+            const size_t blockLen = strlen(cfg.blocklist);
+            const size_t need = allowLen + blockLen + 2;
+            if (snap.buf != nullptr && need <= snap.cap && snap.cap <= need + 640) {
+                memcpy(snap.buf, cfg.allowlist, allowLen + 1);
+                memcpy(snap.buf + allowLen + 1, cfg.blocklist, blockLen + 1);
+                snap.blockOff = allowLen + 1;
+                snap.enabled = cfg.enabled;
+                snap.gen = gDnsFilterCfgGen;
+                portEXIT_CRITICAL(&gDnsFilterCfgMux);
+                break;
+            }
+            portEXIT_CRITICAL(&gDnsFilterCfgMux);
+            const size_t allocCap = need + 128;
+            char* resized = static_cast<char*>(std::realloc(snap.buf, allocCap));
+            if (resized == nullptr) break;
+            snap.buf = resized;
+            snap.cap = allocCap;
+        }
+    }
+    bool allowed = false;
+    if (snap.gen == gDnsFilterCfgGen && snap.buf != nullptr) {
+        if (snap.enabled && domainLen > 0) {
+            const size_t allowLen = longestRuleMatchLenCstr(snap.buf, domainBuf, domainLen);
+            allowed = allowLen != 0 &&
+                      allowLen >= longestRuleMatchLenCstr(snap.buf + snap.blockOff, domainBuf, domainLen);
+        }
+    } else {
         portENTER_CRITICAL(&gDnsFilterCfgMux);
-        rulesSnapshot = cfg;
-        cachedGen = gDnsFilterCfgGen;
+        allowed = isAllowedDomainCstr(cfg, domainBuf, domainLen);
         portEXIT_CRITICAL(&gDnsFilterCfgMux);
     }
-    const DNSFilterConfig& currentRules = rulesSnapshot;
 #endif
-    if (!isAllowedDomainCstr(currentRules, domainBuf, domainLen)) {
+    if (!allowed) {
         logBlockedRequest(domainBuf);
 #ifndef WIFI_BRIDGE_STRICT_ALLOWLIST
         dnsIpBlockerRememberDomain(domainBuf, upstreamReady ? 1 : 0);
@@ -1786,8 +1870,8 @@ extern "C" void dnsIpPolicyService(const char* allowlistRules, const char* block
             portENTER_CRITICAL(&gDnsIpPolicyMux);
             clearEntries(gBlockedIps, kBlockedIpCapacity, gBlockedIpCount);
             clearPendingBlockResolveLocked();
-            memset(gBlocklistSnapshot, 0, sizeof(gBlocklistSnapshot));
-            memset(gAllowlistSnapshot, 0, sizeof(gAllowlistSnapshot));
+            gBlocklistFp = RuleFingerprint{};
+            gAllowlistFp = RuleFingerprint{};
             gLastBlockResolveAtSeconds = 0;
             gLastFullRefreshAtSeconds = nowSeconds;
             gNextBlockResolveRuleIndex = 0;
@@ -1798,11 +1882,12 @@ extern "C" void dnsIpPolicyService(const char* allowlistRules, const char* block
     }
 
     bool blocklistHasRules = hasRules(blocklistRules);
+    const RuleFingerprint allowFp = computeRuleFingerprint(allowlistRules);
+    const RuleFingerprint blockFp = computeRuleFingerprint(blocklistRules);
 
     bool snapshotChanged;
     portENTER_CRITICAL(&gDnsIpPolicyMux);
-    snapshotChanged = !snapshotMatches(blocklistRules, gBlocklistSnapshot) ||
-                      !snapshotMatches(allowlistRules, gAllowlistSnapshot);
+    snapshotChanged = !(blockFp == gBlocklistFp) || !(allowFp == gAllowlistFp);
     portEXIT_CRITICAL(&gDnsIpPolicyMux);
 
     bool fullRefreshDue = blocklistHasRules &&
@@ -1814,9 +1899,10 @@ extern "C" void dnsIpPolicyService(const char* allowlistRules, const char* block
     if (snapshotChanged || fullRefreshDue) {
         if (!upstreamReady) return;  // cache stays on old IPs; retry next tick
         size_t stagingCount = buildStagingFiltered(allowlistRules, blocklistRules, nowSeconds);
+        const bool blocklistHasContent = (blocklistRules != nullptr && blocklistRules[0] != '\0');
 
         portENTER_CRITICAL(&gDnsIpPolicyMux);
-        applyStagingLocked(stagingCount, allowlistRules, blocklistRules, nowSeconds);
+        applyStagingLocked(stagingCount, allowFp, blockFp, blocklistHasContent, nowSeconds);
         portEXIT_CRITICAL(&gDnsIpPolicyMux);
         return;
     }
@@ -1863,33 +1949,63 @@ extern "C" void dnsIpPolicyService(const char* allowlistRules, const char* block
 #ifndef WIFI_BRIDGE_STRICT_ALLOWLIST
 // Thread-safe, rate-limited wrapper for loop(): avoids Core 0/1 torn reads on
 // gDnsFilterCfg and reduces hot-path spinlock contention from ~300 Hz to 1 Hz.
+// Allocates a compact exact-length rule copy (PSRAM-preferred on S3) ONLY while
+// BlocklistIps mode is active, saving 6,145 B of permanent static BSS.
 void dnsIpPolicyServiceConfig(const DNSFilterConfig& cfg, bool upstreamReady) {
-    static DNSFilterConfig sPolicySnap;
+    static char* sRuleBuf = nullptr;
+    static size_t sRuleCap = 0;
+    static size_t sBlockOff = 0;
+    static bool sEnabled = false;
     static uint32_t sPolicyGen = 0;
     static uint32_t sLastTickMs = 0;
     const uint32_t nowMs = millis();
 
-    const bool genChanged = (sPolicyGen != gDnsFilterCfgGen);
-    if (genChanged) {
-        portENTER_CRITICAL(&gDnsFilterCfgMux);
-        sPolicySnap = cfg;
-        sPolicyGen = gDnsFilterCfgGen;
-        portEXIT_CRITICAL(&gDnsFilterCfgMux);
-    }
-
     if (dnsApInternetBlockReasons() != 0 || gDnsIpPolicyMode != static_cast<uint8_t>(DnsIpPolicyMode::BlocklistIps)) {
+        if (sRuleBuf != nullptr) {
+            mem_alloc::psramPreferFree(sRuleBuf);
+            sRuleBuf = nullptr;
+            sRuleCap = 0;
+            sBlockOff = 0;
+            sPolicyGen = 0;
+        }
         if (gBlockedTableDirty) {
-            dnsIpPolicyService(sPolicySnap.allowlist, sPolicySnap.blocklist, 0, 0);
+            dnsIpPolicyService("", "", 0, 0);
         }
         return;
+    }
+
+    const bool genChanged = (sPolicyGen != gDnsFilterCfgGen) || (sRuleBuf == nullptr);
+    if (genChanged) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            portENTER_CRITICAL(&gDnsFilterCfgMux);
+            const size_t allowLen = strlen(cfg.allowlist);
+            const size_t blockLen = strlen(cfg.blocklist);
+            const size_t need = allowLen + blockLen + 2;
+            if (sRuleBuf != nullptr && need <= sRuleCap && sRuleCap <= need + 640) {
+                memcpy(sRuleBuf, cfg.allowlist, allowLen + 1);
+                memcpy(sRuleBuf + allowLen + 1, cfg.blocklist, blockLen + 1);
+                sBlockOff = allowLen + 1;
+                sEnabled = cfg.enabled;
+                sPolicyGen = gDnsFilterCfgGen;
+                portEXIT_CRITICAL(&gDnsFilterCfgMux);
+                break;
+            }
+            portEXIT_CRITICAL(&gDnsFilterCfgMux);
+            const size_t allocCap = need + 128;
+            char* resized = static_cast<char*>(mem_alloc::psramPreferRealloc(sRuleBuf, allocCap));
+            if (resized == nullptr) return;
+            sRuleBuf = resized;
+            sRuleCap = allocCap;
+        }
+        if (sPolicyGen != gDnsFilterCfgGen || sRuleBuf == nullptr) return;
     }
 
     if (!genChanged && gPendingBlockCount == 0 && (nowMs - sLastTickMs < 1000u)) {
         return;
     }
     sLastTickMs = nowMs;
-    dnsIpPolicyService(sPolicySnap.allowlist, sPolicySnap.blocklist,
-                       sPolicySnap.enabled ? 1 : 0, upstreamReady ? 1 : 0);
+    dnsIpPolicyService(sRuleBuf, sRuleBuf + sBlockOff,
+                       sEnabled ? 1 : 0, upstreamReady ? 1 : 0);
 }
 #endif
 
@@ -1920,8 +2036,8 @@ extern "C" void dnsIpBlockerClear(void) {
     portENTER_CRITICAL(&gDnsIpPolicyMux);
     clearEntries(gBlockedIps, kBlockedIpCapacity, gBlockedIpCount);
     clearPendingBlockResolveLocked();
-    memset(gBlocklistSnapshot, 0, sizeof(gBlocklistSnapshot));
-    memset(gAllowlistSnapshot, 0, sizeof(gAllowlistSnapshot));
+    gBlocklistFp = RuleFingerprint{};
+    gAllowlistFp = RuleFingerprint{};
     gLastBlockResolveAtSeconds = 0;
     gNextBlockResolveRuleIndex = 0;
     gIpForwardDropCount = 0;

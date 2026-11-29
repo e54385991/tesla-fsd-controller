@@ -883,16 +883,19 @@ static inline void wifiBridgeLoadConfig() {
 
 static inline void wifiBridgeSaveConfig() {
     // Snapshot networks[] under mux so HTTP handlers can't mutate the array
-    // mid-iteration (torn ssid/pass strings in NVS). NVS writes run outside
-    // the critical section since Preferences API may block.
+    // mid-iteration (torn ssid/pass strings in NVS). Allocate exact count on
+    // heap to keep async_tcp stack lean; fall back to per-entry copy on OOM.
     bool     snapEnabled = false;
     uint8_t  snapCount   = 0;
-    SavedUpstreamNetwork snapNetworks[MAX_UPSTREAM_NETWORKS];
+    SavedUpstreamNetwork* snapNetworks = static_cast<SavedUpstreamNetwork*>(
+        malloc(sizeof(SavedUpstreamNetwork) * MAX_UPSTREAM_NETWORKS));
     portENTER_CRITICAL(&gWifiBridgeMux);
     snapEnabled = gWifiBridgeCfg.enabled;
     snapCount   = gWifiBridgeCfg.networkCount;
-    for (uint8_t i = 0; i < MAX_UPSTREAM_NETWORKS; ++i) {
-        snapNetworks[i] = gWifiBridgeCfg.networks[i];
+    if (snapNetworks) {
+        for (uint8_t i = 0; i < snapCount && i < MAX_UPSTREAM_NETWORKS; ++i) {
+            snapNetworks[i] = gWifiBridgeCfg.networks[i];
+        }
     }
     portEXIT_CRITICAL(&gWifiBridgeMux);
 
@@ -905,13 +908,32 @@ static inline void wifiBridgeSaveConfig() {
         snprintf(ssidKey, sizeof(ssidKey), "ub_s%u", i);
         snprintf(passKey, sizeof(passKey), "ub_p%u", i);
         if (i < snapCount) {
-            p.putString(ssidKey, snapNetworks[i].ssid);
-            p.putString(passKey, snapNetworks[i].pass);
+            if (snapNetworks) {
+                p.putString(ssidKey, snapNetworks[i].ssid);
+                p.putString(passKey, snapNetworks[i].pass);
+            } else {
+                SavedUpstreamNetwork one;
+                bool valid = false;
+                portENTER_CRITICAL(&gWifiBridgeMux);
+                if (i < gWifiBridgeCfg.networkCount) {
+                    one = gWifiBridgeCfg.networks[i];
+                    valid = true;
+                }
+                portEXIT_CRITICAL(&gWifiBridgeMux);
+                if (valid) {
+                    p.putString(ssidKey, one.ssid);
+                    p.putString(passKey, one.pass);
+                } else {
+                    p.remove(ssidKey);
+                    p.remove(passKey);
+                }
+            }
         } else {
             p.remove(ssidKey);
             p.remove(passKey);
         }
     }
+    free(snapNetworks);
     p.putBool("ub_dnsEn", gDnsFilterCfg.enabled);
     p.putString("ub_allow", gDnsFilterCfg.allowlist);
     p.putString("ub_block", gDnsFilterCfg.blocklist);

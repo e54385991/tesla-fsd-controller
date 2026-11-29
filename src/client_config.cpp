@@ -107,11 +107,15 @@ static bool writeState(const ClientConfigState& state) {
 }
 
 static void stateJson(const ClientConfigState& state, String& out) {
-    char body[kClientConfigCapacity + 96];
-    snprintf(body, sizeof(body), "{\"revision\":%lu,\"applied\":%lu,\"canRollback\":%s,\"config\":%s}",
+    out = "";
+    out.reserve(strlen(state.current) + 80);
+    char prefix[80];
+    snprintf(prefix, sizeof(prefix), "{\"revision\":%lu,\"applied\":%lu,\"canRollback\":%s,\"config\":",
         static_cast<unsigned long>(state.revision), static_cast<unsigned long>(state.applied),
-        state.previous[0] ? "true" : "false", state.current);
-    out = body;
+        state.previous[0] ? "true" : "false");
+    out += prefix;
+    out += state.current;
+    out += '}';
 }
 
 static void errorJson(int code, const char* error, String& out, int& status) {
@@ -152,12 +156,16 @@ bool apiGet(const char* authorization, String& response, int& status) {
         errorJson(401, "unauthorized", response, status);
         return false;
     }
-    ClientConfigState state;
-    if (!readState(state)) {
+    std::unique_ptr<ClientConfigState> state(new (std::nothrow) ClientConfigState());
+    if (!state) {
+        errorJson(503, "low_heap", response, status);
+        return false;
+    }
+    if (!readState(*state)) {
         errorJson(500, "storage", response, status);
         return false;
     }
-    stateJson(state, response);
+    stateJson(*state, response);
     status = 200;
     return true;
 }
@@ -195,16 +203,22 @@ bool apiChange(const char* authorization, const char* body, size_t length,
     }
 
     // The AsyncWebServer body handler already materialised the request; copy
-    // only to guarantee NUL termination and to run the same depth checks.
-    char input[kClientConfigCapacity + 64];
-    memcpy(input, body, length);
+    // to a temporary heap buffer (keeps async_tcp stack lean) to guarantee NUL
+    // termination and run the same depth checks.
+    std::unique_ptr<char[]> input(new (std::nothrow) char[length + 1]);
+    if (!input) {
+        errorJson(503, "low_heap", response, status);
+        return false;
+    }
+    memcpy(input.get(), body, length);
     input[length] = '\0';
-    if (memchr(input, '\0', length) || !safeJsonDepth(input)) {
+    if (memchr(input.get(), '\0', length) || !safeJsonDepth(input.get())) {
         errorJson(400, "invalid_json", response, status);
         return false;
     }
     const std::unique_ptr<cJSON, decltype(&cJSON_Delete)> parsed(
-        cJSON_ParseWithLengthOpts(input, length + 1, nullptr, true), cJSON_Delete);
+        cJSON_ParseWithLengthOpts(input.get(), length + 1, nullptr, true), cJSON_Delete);
+    input.reset();
     const cJSON* revision = cJSON_GetObjectItemCaseSensitive(parsed.get(), "revision");
     if (!cJSON_IsObject(parsed.get()) || !cJSON_IsNumber(revision) ||
         !(revision->valuedouble >= 1 && revision->valuedouble <= UINT32_MAX) ||
@@ -213,17 +227,21 @@ bool apiChange(const char* authorization, const char* body, size_t length,
         return false;
     }
 
-    ClientConfigState state;
-    if (!readState(state)) {
+    std::unique_ptr<ClientConfigState> state(new (std::nothrow) ClientConfigState());
+    if (!state) {
+        errorJson(503, "low_heap", response, status);
+        return false;
+    }
+    if (!readState(*state)) {
         errorJson(500, "storage", response, status);
         return false;
     }
-    if (state.revision != static_cast<uint32_t>(revision->valuedouble)) {
+    if (state->revision != static_cast<uint32_t>(revision->valuedouble)) {
         errorJson(409, "revision_conflict", response, status);
         return false;
     }
-    const uint32_t originalRevision = state.revision;
-    const uint32_t originalApplied = state.applied;
+    const uint32_t originalRevision = state->revision;
+    const uint32_t originalApplied = state->applied;
     switch (change) {
         case Change::Publish: {
             cJSON* config = cJSON_GetObjectItemCaseSensitive(parsed.get(), "config");
@@ -232,33 +250,38 @@ bool apiChange(const char* authorization, const char* body, size_t length,
                 return false;
             }
             // cJSON_PrintPreallocated needs a few bytes of extra working space.
-            char json[kClientConfigCapacity + 5];
-            if (!cJSON_PrintPreallocated(config, json, sizeof(json), false) ||
-                strlen(json) >= kClientConfigCapacity) {
+            constexpr size_t kJsonCap = kClientConfigCapacity + 5;
+            std::unique_ptr<char[]> json(new (std::nothrow) char[kJsonCap]);
+            if (!json) {
+                errorJson(503, "low_heap", response, status);
+                return false;
+            }
+            if (!cJSON_PrintPreallocated(config, json.get(), kJsonCap, false) ||
+                strlen(json.get()) >= kClientConfigCapacity) {
                 errorJson(413, "config_too_large", response, status);
                 return false;
             }
-            if (!state.publish(json)) {
+            if (!state->publish(json.get())) {
                 errorJson(409, "revision_exhausted", response, status);
                 return false;
             }
             break;
         }
         case Change::Rollback:
-            if (!state.rollback()) {
+            if (!state->rollback()) {
                 errorJson(409, "rollback_unavailable", response, status);
                 return false;
             }
             break;
         case Change::Acknowledge:
-            state.acknowledge(static_cast<uint32_t>(revision->valuedouble));
+            state->acknowledge(static_cast<uint32_t>(revision->valuedouble));
             break;
     }
-    if ((state.revision != originalRevision || state.applied != originalApplied) && !writeState(state)) {
+    if ((state->revision != originalRevision || state->applied != originalApplied) && !writeState(*state)) {
         errorJson(500, "storage", response, status);
         return false;
     }
-    stateJson(state, response);
+    stateJson(*state, response);
     status = 200;
     return true;
 }
@@ -308,7 +331,7 @@ static bool startMothershipHttp() {
     config.max_uri_len = kFsdMaxUriLen;
     config.max_resp_headers = kFsdMaxRespHeaders;
     config.core_id = 0;
-    config.stack_size = 8192;
+    config.stack_size = 6144;  // Plain HTTP 4567 never invokes mbedTLS or esp_http_client
     config.max_open_sockets = 3;
     config.backlog_conn = 4;
     // Allow concurrent keep-alive sockets and evict the oldest idle socket
