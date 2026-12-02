@@ -21,6 +21,7 @@
 #include <lwip/sockets.h>
 #include <SPIFFS.h>
 #include <sys/time.h>
+#include <cctype>
 
 #ifndef WIFI_BRIDGE_ENABLED
 #error "This firmware requires WIFI_BRIDGE_ENABLED (CAN injection has been removed)."
@@ -1258,7 +1259,7 @@ static void setupWebServer() {
         // O(N^2) byte-by-byte cbuf ringbuffer reallocations and 3x heap spikes.
         const size_t blockedCap = gDnsFilter.blockedDomainCount();
         const size_t estCap = 1536u + strlen(gDnsFilterCfg.allowlist) +
-                              strlen(gDnsFilterCfg.blocklist) + blockedCap * 96u
+                              strlen(gDnsFilterCfg.blocklist) + blockedCap * 96u + 256u
 #ifdef CLIENT_CONFIG_HTTPS_ENABLED
                               + 2560u
 #endif
@@ -1342,6 +1343,12 @@ static void setupWebServer() {
         resp->print(",\"dnsBlockCount\":"); resp->print(static_cast<unsigned>(wifiBridgeDnsRuleCount(gDnsFilterCfg.blocklist)));
         resp->print(",\"dnsAllow\":\""); writeJsonEscaped(*resp, gDnsFilterCfg.allowlist); resp->print("\"");
         resp->print(",\"dnsBlock\":\""); writeJsonEscaped(*resp, gDnsFilterCfg.blocklist); resp->print("\"");
+        const DnsTempAllowStatus tempAllow = dnsGetTempAllowStatus();
+        resp->print(",\"tempAllow\":{\"domain\":\"api-prd.vn.cloud.tesla.cn\",\"active\":");
+        resp->print(tempAllow.active ? "true" : "false");
+        resp->print(",\"remainingMs\":"); resp->print(static_cast<unsigned>(tempAllow.remainingMs));
+        resp->print(",\"totalMs\":"); resp->print(static_cast<unsigned>(tempAllow.totalMs));
+        resp->print("}");
 
         uint32_t totalBlocked = 0;
         auto* entries = blockedCap > 0
@@ -1473,6 +1480,50 @@ static void setupWebServer() {
         req->send(200, "text/plain", "OK");
     });
 
+    // Runtime-only temporary allow for the music-login flow. seconds=0 cancels
+    // an active window immediately; otherwise the rule expires on its own and
+    // never touches NVS. Reject while the FSD hijack is enabled because the
+    // hijack takes DNS priority and this window would have no effect.
+    server.on("/api/wifi-bridge/temp-allow", HTTP_GET, [](AsyncWebServerRequest* req) {
+        if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
+        if (!req->hasParam("seconds")) { req->send(400, "text/plain", "missing seconds"); return; }
+        String raw = req->getParam("seconds")->value();
+        raw.trim();
+        bool numeric = raw.length() > 0 && raw.length() <= 3;
+        for (size_t i = 0; numeric && i < raw.length(); ++i) {
+            if (!isdigit(static_cast<unsigned char>(raw[i]))) numeric = false;
+        }
+        if (!numeric) { req->send(400, "text/plain", "invalid seconds"); return; }
+
+        const int seconds = raw.toInt();
+        if (seconds == 0) {
+            dnsClearTempAllow();
+            req->send(200, "application/json",
+                      "{\"ok\":true,\"active\":false,\"remainingMs\":0}");
+            return;
+        }
+        if (seconds < 1 || seconds > 300) {
+            req->send(400, "text/plain", "invalid seconds");
+            return;
+        }
+#ifdef CLIENT_CONFIG_HTTPS_ENABLED
+        if (fsd_mock::enabled()) {
+            req->send(409, "application/json", "{\"error\":\"fsd_on\"}");
+            return;
+        }
+#endif
+        if (!dnsSetTempAllow("api-prd.vn.cloud.tesla.cn", static_cast<uint32_t>(seconds))) {
+            req->send(400, "text/plain", "temp allow failed");
+            return;
+        }
+        char body[160];
+        snprintf(body, sizeof(body),
+                 "{\"ok\":true,\"domain\":\"api-prd.vn.cloud.tesla.cn\",\"active\":true,"
+                 "\"seconds\":%d,\"remainingMs\":%u}",
+                 seconds, static_cast<unsigned>(seconds * 1000));
+        req->send(200, "application/json", body);
+    });
+
     server.on("/api/wifi-bridge/add", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
         if (!req->hasParam("ssid")) { req->send(400, "text/plain", "missing ssid"); return; }
@@ -1586,7 +1637,9 @@ static void setupWebServer() {
         }
         if (req->hasParam("enabled")) {
             client_config::cancelAutoOff();
-            fsd_mock::setEnabled(req->getParam("enabled")->value().toInt() != 0);
+            const bool enableFsd = req->getParam("enabled")->value().toInt() != 0;
+            if (enableFsd) dnsClearTempAllow();
+            fsd_mock::setEnabled(enableFsd);
             client_config::requestListenerSync();
         }
         if (req->hasParam("mode")) {
@@ -1915,6 +1968,15 @@ void loop() {
 #ifndef WIFI_BRIDGE_STRICT_ALLOWLIST
     dnsIpPolicyServiceConfig(gDnsFilterCfg, WiFi.isConnected());
 #endif
+    // Expire the runtime api-prd music-login window once per second. DNS
+    // matching already compares the deadline, so blocking is immediate even
+    // between these service ticks; this only flushes the caches.
+    static uint32_t lastTempAllowServiceMs = 0;
+    const uint32_t tempAllowNowMs = millis();
+    if (tempAllowNowMs - lastTempAllowServiceMs >= 1000) {
+        lastTempAllowServiceMs = tempAllowNowMs;
+        dnsTempAllowService();
+    }
     syncNATState();
 
     // Flush new RAM log entries to SPIFFS every 3 s (Core 0 only).

@@ -95,13 +95,14 @@ class DNSWhitelistServer {
         replyIp = ip.value;
     }
     void sendNoAnswerResponse(const uint8_t*, size_t, uint16_t) { replyCode = 0; }
-    void sendBlockedResponse(const uint8_t*, size_t, uint16_t, uint16_t) { replyCode = 3; }
+    void sendBlockedResponse(const uint8_t*, size_t, uint16_t, uint16_t, const char*) { replyCode = 3; }
     void logBlockedRequest(const char*) {}
     bool forwardUpstreamQuery(uint8_t*, size_t, size_t, uint8_t*, size_t, size_t&) {
         ++forwardedQueries;
         return true;
     }
     void cacheAllowedAddressesFromResponse(const char*, const uint8_t*, size_t) {}
+    void clampAnswerTtls(uint8_t*, size_t, uint32_t) {}
     void sendRawReply(const uint8_t*, size_t) { replyCode = 0; }
 };
 constexpr int WL_CONNECTED = 1;
@@ -168,6 +169,12 @@ bool gFsdRedirectEnabled = false;
 char gFsdRedirectHosts[256] = {}, gFsdRedirectLast[256] = {};
 IPAddress gFsdRedirectAnswer;
 unsigned gFsdRedirectTotal = 0;
+int gDnsTempAllowMux = 0;
+char gDnsTempAllowDomain[128] = {};
+uint32_t gDnsTempAllowUntilMs = 0;
+uint32_t gDnsTempAllowDurationMs = 0;
+bool gDnsTempAllowActive = false;
+struct DnsTempAllowStatus { bool active = false; uint32_t remainingMs = 0, totalMs = 0; };
 '''
 
 STRICT_PREAMBLE = r'''
@@ -284,6 +291,30 @@ int main() {
     assert(dnsApInternetBlockReasons() == bothReasons);
     updateRules(true, true, nullptr);
     assert(dnsApInternetBlockReasons() == kApInternetDnsAllowlistEmpty);
+
+    // Runtime temporary allow: exact host only, deadline-based, wrap-safe.
+    gDnsTempAllowActive = true;
+    std::strcpy(gDnsTempAllowDomain, "api-prd.vn.cloud.tesla.cn");
+    gDnsTempAllowDurationMs = 10000;
+    gTestNowMs = 1000;
+    gDnsTempAllowUntilMs = 11000;
+    assert(dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
+    assert(dnsTempAllowMatches("API-PRD.VN.CLOUD.TESLA.CN"));
+    assert(!dnsTempAllowMatches("api-ap-prd.vn.cloud.tesla.cn"));
+    auto tempStatus = dnsGetTempAllowStatus();
+    assert(tempStatus.active && tempStatus.remainingMs == 10000 && tempStatus.totalMs == 10000);
+    gTestNowMs = 11000;
+    assert(!dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
+    assert(!dnsGetTempAllowStatus().active);
+    gTestNowMs = UINT32_MAX - 4999;  // deadline wraps past zero
+    gDnsTempAllowUntilMs = 5000;
+    assert(dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
+    tempStatus = dnsGetTempAllowStatus();
+    assert(tempStatus.active && tempStatus.remainingMs == 10000);
+    gTestNowMs = 5001;
+    assert(!dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
+    gDnsTempAllowActive = false;
+    gTestNowMs = 0;
 
     // Exercise the local DNS entry point. Cached entries cannot answer a
     // query while locked, and FSD redirects remain local.
@@ -557,6 +588,8 @@ def main():
         "bool getRuleByIndex(", "size_t countRules(",
         "bool containsFreshIpLocked(",
         "bool dnsFsdRedirectMatchesHost(const char* hosts, const char* domain) {",
+        "bool dnsTempAllowMatches(const char* domain) {",
+        "DnsTempAllowStatus dnsGetTempAllowStatus() {",
         "bool DNSWhitelistServer::isAllowedDomainCstr(",
         "bool DNSWhitelistServer::isAllowedDomain(",
         "void resolveAndRememberDomain(", "size_t buildStagingFiltered(",

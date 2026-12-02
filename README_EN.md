@@ -26,6 +26,10 @@ Each environment produces two files in the repository root:
 | `esp32-wifi` | Standard ESP32 | `esp32_wifi_v1.4.35.bin` | Pure Wi-Fi bridge + DNS filter, lean web UI (port `80`), no 443 FSD mock |
 | **`esp32s3-waveshare-wifi`** | **Waveshare ESP32-S3** | **`esp32s3_waveshare_wifi_v1.4.35.bin`** | **Primary build: Wi-Fi bridge + DNS filter + on-demand FSD mock (TLS 1.3), management on port `10010`** |
 
+### Temporary `api-prd` allow for music login
+
+The management page has a **Temporary allow (music login)** control in the DNS section. Pick 5 / 8 / 10 / 15 / 30 seconds and confirm; only `api-prd.vn.cloud.tesla.cn` is allowed, then the normal blocklist is restored automatically (or press **Block now**). The window is runtime-only (never written to NVS) and is rejected/cancelled while the FSD mock is enabled, because the FSD DNS hijack takes priority. API: `GET /api/wifi-bridge/temp-allow?seconds=10` (`seconds=0` cancels).
+
 ### TLS compatibility tests
 
 Run the external matrix from a phone/PC connected to the device AP after enabling FSD mock:

@@ -234,10 +234,12 @@ tesla-hermes-snapshot-motors.s3.amazonaws.com
 **`api-prd.vn.cloud.tesla.cn`（默认黑名单）**
 
 - 车机恢复出厂设置后，可能遇到 **QQ 音乐无法显示扫码登录、网易云音乐异常** 等问题。
-- 此时可先把 `api-prd.vn.cloud.tesla.cn` 加入白名单再试。黑白名单长度相同时**白名单优先**，因此不需要删除黑名单里的同名条目。
-- 放行后 Tesla 云端可能改写 FSD 配置，需要自行承担风险。
-- **音乐软件恢复后请立刻把它移回黑名单，或直接断开 Wi-Fi**，不要长期放行。
-- FSD 下发的劫持判断排在 DNS 黑白名单之前：只要「FSD 下发」开启，即使 `api-prd` 在黑名单中，`/feature_configuration` 仍会被本地劫持。
+- 此时可在管理页「DNS 过滤 / 白名单」卡片使用 **「临时放通（音乐登录）」**：选择 5 / 8 / 10 / 15 / 30 秒，确认后仅放行 `api-prd.vn.cloud.tesla.cn`，到点自动恢复黑名单阻断；也可点「立即封禁」提前结束。
+- 临时放通是**纯运行时状态，不写入 NVS**，重启后仍按黑名单阻断。放通期间只放行该域名，不会放行 `api-ap-prd` / `device-api` / hermes 等其它黑名单域名。
+- **仅在 FSD 虚拟服务器关闭时有效**：FSD 劫持开启时 `api-prd` 会优先解析到本机，临时放通没有意义；开启 FSD 会自动取消临时放通，服务端也会拒绝在 FSD 开启时启动。
+- 为缩短车机 DNS 缓存窗口，临时放通返回的 A/CNAME TTL 会被压到剩余秒数且不超过 5 秒；但已建立的 TCP 连接和车机侧缓存仍可能持续到连接关闭，不能替代断开 Wi-Fi。
+- 放行后 Tesla 云端可能改写 FSD 配置，需要自行承担风险；FSD 劫持判断仍排在临时放通之前：只要「FSD 下发」开启，即使临时放通进行中，`/feature_configuration` 仍会被本地劫持。
+- API：`/api/wifi-bridge/temp-allow?seconds=5|8|10|15|30`，`seconds=0` 立即取消。
 
 **`assistant-api.prd.cnn1.vn.cloud.tesla.cn`（默认外网黑名单）**
 
@@ -363,6 +365,7 @@ uv run --with pyserial tests/run_device_tls_selftest.py --port /dev/cu.usbmodem2
 | 接口 | 方法 | 说明 |
 |---|---|---|
 | `/api/wifi-bridge/status` | GET | 桥接、DNS、FSD 状态；`fsdMock` 字段含载荷、命中、握手等 |
+| `/api/wifi-bridge/temp-allow?seconds=10` | GET | 临时放通 `api-prd`（音乐登录），到点自动封禁；`seconds=0` 立即取消；不持久化，FSD 开启时返回 409 |
 | `/api/fsd-mock/payload` | GET | 当前 compact JSON |
 | `/api/fsd-mock/payload` | POST | 写入 JSON 对象，上限 2048 字节 |
 | `/api/fsd-mock/set?enabled=1&mode=reply&preset=default` | GET | 启停、切换模式、加载预设 |
@@ -491,7 +494,7 @@ PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 ~/.platformio/penv/.espidf-6.1.1/bin/pip i
 
 **QQ 音乐不能扫码 / 网易云音乐异常？**
 
-把 `api-prd.vn.cloud.tesla.cn` 临时加入白名单（同名时白名单优先）。音乐恢复后立即移回黑名单或断开 Wi-Fi，避免云端改写 FSD 配置。
+在管理页「DNS 过滤 / 白名单」里使用「临时放通（音乐登录）」，选择 5～30 秒；到点会自动恢复 `api-prd.vn.cloud.tesla.cn` 的黑名单阻断。不要长期放行；如仍异常可直接断开 Wi-Fi。FSD 虚拟服务器开启时请先关闭，否则临时放通不生效。
 
 **车机连上了但没有网络？**
 

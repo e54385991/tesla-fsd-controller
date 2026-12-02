@@ -112,9 +112,26 @@ dialog.box{color:#e6edf3}dialog::backdrop{background:rgba(0,0,0,.72)}
     <button id="dnsResetBlock">黑名单恢复默认</button>
     <div style="margin-top:8px;padding:8px 10px;border:1px solid #9e6a03;border-radius:6px;background:#2d2103;color:#e3b341;font-size:12px;line-height:1.6">
       ⚠️ hermes-prd.vn.cloud.tesla.cn 默认在<b>黑名单</b>（无车控版更安全）。仅 <b>Model 3/Y</b> 可能需要开启，以便 FSD 下发时让车机认为在线并请求配置；<b>Model S/X 不开启也会请求配置，且 S/X 请勿开启</b>。勾选需等待 10 秒确认，确认后追加到白名单末尾并<b>临时从黑名单移除</b>，取消勾选后自动恢复黑名单；<b>只放行 hermes-prd</b>，hermes-stream-prd / hermes-x2-api / signaling 仍保持黑名单阻断；存在被封禁 FSD 权限的风险。<br>
-      ⛔ api-prd.vn.cloud.tesla.cn 默认在黑名单：车机恢复出厂后如 QQ 音乐无法显示扫码登录 / 网易云音乐异常，可先加入白名单（同长度白名单优先）；放行后云端可能改写 FSD 配置，风险自担。音乐恢复后请立刻移回黑名单或断开 Wi-Fi。<br>
+      ⛔ api-prd.vn.cloud.tesla.cn 默认在黑名单：车机恢复出厂后如 QQ 音乐无法显示扫码登录 / 网易云音乐异常，可使用下方「临时放通」；放通后云端可能改写 FSD 配置，风险自担。到点会自动封禁；也可随时立即封禁。<br>
       ⛔ mothership.vn.teslamotors.com / mothership.vn.cloud.tesla.cn 默认在外网黑名单；FSD 开启时按 Windows 版劫持到本机 443/4567，关闭后阻断直连。<br>
       ⛔ assistant-api.prd.cnn1.vn.cloud.tesla.cn 默认在外网黑名单（语音助手 / 配置端点），避免云端下发配置。
+    </div>
+    <div style="margin-top:10px;padding:8px 10px;border:1px solid #1f6feb;border-radius:6px;background:#0d1b2e">
+      <div style="font-size:12px;font-weight:600;color:#58a6ff">临时放通 api-prd.vn.cloud.tesla.cn（音乐登录）</div>
+      <div class="dim" style="font-size:11px;line-height:1.6;margin-top:2px">仅临时放行该域名，到点立即恢复黑名单阻断；不写入 NVS，重启也会恢复。FSD 虚拟服务器开启时不生效（会自动取消临时放通），请先关闭 FSD。放通期间 Tesla 云端可能改写 FSD 配置，风险自担。</div>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px">
+        <select id="tempAllowSec" style="width:auto;min-width:88px">
+          <option value="5">5 秒</option>
+          <option value="8">8 秒</option>
+          <option value="10" selected>10 秒</option>
+          <option value="15">15 秒</option>
+          <option value="30">30 秒</option>
+        </select>
+        <button class="green" id="tempAllowBtn">临时放通</button>
+        <button class="red" id="tempAllowStop" style="display:none">立即封禁</button>
+        <span class="dim" id="tempAllowState" style="font-size:12px">未放通</span>
+      </div>
+      <div class="msg" id="tempAllowMsg"></div>
     </div>
     <label style="margin-top:8px"><input type="checkbox" id="hermesControl" disabled> 启用 hermes 远程车控（默认关闭；仅 3/Y 可能需要，S/X 勿开）</label>
     <div class="dim" style="font-size:11px;line-height:1.6;margin-top:-2px">取消勾选会把 <code>hermes-prd.vn.cloud.tesla.cn</code> 从白名单<strong>任意位置</strong>移除（不区分大小写/分隔符），并重新加回黑名单。</div>
@@ -193,6 +210,18 @@ dialog.box{color:#e6edf3}dialog::backdrop{background:rgba(0,0,0,.72)}
   <button type="button" class="red" id="dnsDisableSubmit" disabled>确认禁用</button>
 </dialog>
 
+<dialog class="box" id="tempAllowDialog" aria-labelledby="tempAllowTitle">
+  <h3 id="tempAllowTitle" style="color:#58a6ff">临时放通 api-prd？</h3>
+  <div style="font-size:12px;line-height:1.8">
+    将临时放行 <code>api-prd.vn.cloud.tesla.cn</code> <b id="tempAllowDialogSec">10</b> 秒，用于 QQ 音乐 / 网易云音乐登录。<br>
+    • 到点会立即恢复黑名单阻断，也可随时点「立即封禁」。<br>
+    • <b>FSD 虚拟服务器开启时不生效</b>，需先关闭 FSD。<br>
+    • 放通期间 Tesla 云端可能改写 FSD 配置，风险自担。
+  </div>
+  <button type="button" class="green" id="tempAllowConfirmBtn">确认放通</button>
+  <button type="button" id="tempAllowCancelBtn">取消</button>
+</dialog>
+
 <script>
 'use strict';
 var token=''; try{token=sessionStorage.getItem('fsd_tok')||'';}catch(e){}
@@ -201,6 +230,10 @@ var refreshQueued=false, bridgeWriteVersion=0;
 var upstreamState='', upstreamRetryAt=null, upstreamRetrySsid='', lastPollAt=0;
 var pendingAfterPin=null;
 var HERMES_DOMAIN='hermes-prd.vn.cloud.tesla.cn';
+var TEMP_ALLOW_DOMAIN='api-prd.vn.cloud.tesla.cn';
+var tempAllowDialog=document.getElementById('tempAllowDialog');
+var tempAllowActive=false, tempAllowRemainingMs=0, tempAllowTotalMs=0;
+var tempAllowDeadline=0, tempAllowFsdOn=false, tempAllowWasActive=false;
 var dnsSwitch=document.getElementById('dnsEn');
 var dnsDisableDialog=document.getElementById('dnsDisableDialog');
 var dnsDisableAck=document.getElementById('dnsDisableAck');
@@ -266,6 +299,141 @@ function renderDnsStatus(d){
   var modeEl=document.getElementById('dnsMode');
   modeEl.textContent=reasons.length?'AP 上游访问已阻断':'默认拒绝：仅放行白名单（'+(d.dnsAllowCount||0)+' 条'+(ipMode===2?' · 严格 IP 白名单':'')+'）';
   modeEl.style.color=reasons.length?'#f85149':'#3fb950';
+}
+function updateTempAllowUi(){
+  var secSel=document.getElementById('tempAllowSec');
+  var btn=document.getElementById('tempAllowBtn');
+  var stop=document.getElementById('tempAllowStop');
+  var state=document.getElementById('tempAllowState');
+  var left=Math.max(0,Math.ceil(tempAllowRemainingMs/1000));
+  var active=tempAllowActive;
+  var dnsOff=dnsEnabled===false;
+  var lock=dnsOff||tempAllowFsdOn||active;
+  secSel.disabled=lock;
+  btn.disabled=lock;
+  stop.style.display=active?'':'none';
+  if(active){
+    state.textContent=left>0?('放通中，剩余 '+left+' 秒'):'已到点，正在恢复黑名单…';
+    state.style.color=left>0?'#3fb950':'#e3b341';
+  }else if(dnsOff){
+    state.textContent='DNS 过滤已关闭，无法放通';
+    state.style.color='#f85149';
+  }else if(tempAllowFsdOn){
+    state.textContent='FSD 虚拟服务器开启时不生效';
+    state.style.color='#f85149';
+  }else{
+    state.textContent='未放通';
+    state.style.color='#8b949e';
+  }
+}
+function renderTempAllowStatus(d,fsd){
+  tempAllowFsdOn=!!(fsd&&fsd.enabled);
+  var ta=d.tempAllow||{};
+  var active=!!ta.active;
+  if(active){
+    var ms=Number(ta.remainingMs);
+    if(!isFinite(ms)||ms<0)ms=0;
+    tempAllowRemainingMs=ms;
+    tempAllowTotalMs=Number(ta.totalMs)||0;
+    tempAllowDeadline=performance.now()+ms;
+    tempAllowWasActive=true;
+  }else{
+    if(tempAllowWasActive){
+      setMsg('tempAllowMsg','已到点，'+TEMP_ALLOW_DOMAIN+' 已恢复黑名单阻断。',true);
+      tempAllowWasActive=false;
+    }
+    tempAllowRemainingMs=0;
+    tempAllowDeadline=0;
+  }
+  tempAllowActive=active;
+  updateTempAllowUi();
+}
+function tickTempAllow(){
+  if(!tempAllowActive)return;
+  tempAllowRemainingMs=Math.max(0,tempAllowDeadline-performance.now());
+  if(tempAllowRemainingMs<=0){
+    tempAllowActive=false;
+    tempAllowWasActive=false;
+    setMsg('tempAllowMsg','已到点，'+TEMP_ALLOW_DOMAIN+' 已恢复黑名单阻断。',true);
+  }
+  updateTempAllowUi();
+}
+function openTempAllowDialog(){
+  if(dnsEnabled===false){
+    setMsg('tempAllowMsg','DNS 过滤已关闭，AP 设备无法访问上游；请先开启 DNS 过滤。',false);
+    return;
+  }
+  if(tempAllowFsdOn){
+    setMsg('tempAllowMsg','FSD 虚拟服务器开启时不生效，请先关闭 FSD 虚拟服务器。',false);
+    return;
+  }
+  if(tempAllowActive){
+    setMsg('tempAllowMsg','临时放通仍在进行中，可点「立即封禁」提前结束。',false);
+    return;
+  }
+  document.getElementById('tempAllowDialogSec').textContent=document.getElementById('tempAllowSec').value;
+  tempAllowDialog.showModal();
+}
+function closeTempAllowDialog(){
+  if(tempAllowDialog.open)tempAllowDialog.close();
+}
+async function startTempAllow(){
+  var sec=Number(document.getElementById('tempAllowSec').value)||10;
+  closeTempAllowDialog();
+  try{
+    var r=await fetch(q('/api/wifi-bridge/temp-allow?seconds='+sec),{cache:'no-store'});
+    var text=await r.text();
+    if(r.ok){
+      var data={}; try{data=JSON.parse(text);}catch(e){}
+      var ms=Number(data.remainingMs);
+      if(!isFinite(ms)||ms<=0)ms=sec*1000;
+      tempAllowActive=true;
+      tempAllowRemainingMs=ms;
+      tempAllowTotalMs=ms;
+      tempAllowDeadline=performance.now()+ms;
+      tempAllowWasActive=true;
+      setMsg('tempAllowMsg','已临时放通 '+sec+' 秒，到点自动封禁。',true);
+      updateTempAllowUi();
+      refresh();
+      return;
+    }
+    if(r.status===403){
+      pendingAfterPin=openTempAllowDialog;
+      setMsg('tempAllowMsg','请重新验证 PIN 后再操作。',false);
+      showPin();
+      return;
+    }
+    if(r.status===409){
+      setMsg('tempAllowMsg','FSD 虚拟服务器开启时不生效，请先关闭 FSD 虚拟服务器。',false);
+      return;
+    }
+    setMsg('tempAllowMsg','临时放通失败：'+(text||('HTTP '+r.status)),false);
+  }catch(e){setMsg('tempAllowMsg','临时放通失败',false);}
+  refresh();
+}
+async function stopTempAllow(){
+  try{
+    var r=await fetch(q('/api/wifi-bridge/temp-allow?seconds=0'),{cache:'no-store'});
+    if(r.ok){
+      tempAllowActive=false;
+      tempAllowRemainingMs=0;
+      tempAllowTotalMs=0;
+      tempAllowDeadline=0;
+      tempAllowWasActive=false;
+      setMsg('tempAllowMsg','已立即封禁 '+TEMP_ALLOW_DOMAIN+'。',true);
+      updateTempAllowUi();
+      refresh();
+      return;
+    }
+    if(r.status===403){
+      pendingAfterPin=stopTempAllow;
+      setMsg('tempAllowMsg','请重新验证 PIN 后再操作。',false);
+      showPin();
+      return;
+    }
+    setMsg('tempAllowMsg','立即封禁失败',false);
+  }catch(e){setMsg('tempAllowMsg','立即封禁失败',false);}
+  refresh();
 }
 function upstreamFailureText(d){
   var failure=d.upstreamFailure;
@@ -345,6 +513,7 @@ function renderUpstreamStatus(d){
 }
 function tickUpstreamStatus(){
   if(document.hidden)return;
+  tickTempAllow();
   // The countdown runs locally. Poll sooner only to observe state transitions.
   if(upstreamRetryAt!==null)renderUpstreamRetry();
   var now=performance.now();
@@ -412,6 +581,7 @@ async function refresh(){
     fhEl.textContent=fh;
     fhEl.style.color=((f.enabled&&!f.active)||f.lastError)?'#f85149':(f.active&&f.enabled?'#3fb950':'#8b949e');
     renderDnsStatus(d);
+    renderTempAllowStatus(d,f);
     var blk=d.dnsBlockedRecent||[], blkTotal=d.dnsBlockedTotal||0;
     document.getElementById('dnsBlkCard').textContent=blkTotal+' 次 / '+blk.length+' 域名';
     document.getElementById('dnsBlkTotal').textContent=blkTotal;
@@ -690,6 +860,11 @@ document.getElementById('hermesConfirmBtn').onclick=async function(){
 };
 document.getElementById('dnsBlkClear').onclick=dnsBlkClear;
 document.getElementById('dnsBlkDl').onclick=dnsBlkDl;
+document.getElementById('tempAllowBtn').onclick=openTempAllowDialog;
+document.getElementById('tempAllowConfirmBtn').onclick=startTempAllow;
+document.getElementById('tempAllowCancelBtn').onclick=closeTempAllowDialog;
+document.getElementById('tempAllowStop').onclick=stopTempAllow;
+tempAllowDialog.addEventListener('cancel',function(e){e.preventDefault();closeTempAllowDialog();});
 document.getElementById('fsdSave').onclick=saveFsd;
 document.getElementById('fsdEn').onchange=saveFsd;
 document.getElementById('fsdAutoOff').onchange=saveFsd;

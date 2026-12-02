@@ -14,7 +14,12 @@ async function loadPage(upstream = {}) {
   const intervals = new Map();
   const timeouts = new Map();
   const writes = [];
-  const state = { dnsEnable: true, dnsAllow: 'example.com', dnsBlock: 'blocked.example', ...upstream };
+  const tempWrites = [];
+  const state = {
+    dnsEnable: true, dnsAllow: 'example.com', dnsBlock: 'blocked.example',
+    tempAllow: { active: false, remainingMs: 0, totalMs: 0 },
+    ...upstream,
+  };
   let now = 0;
   let nextTimerId = 0;
   let rejectDisable = false;
@@ -74,6 +79,21 @@ async function loadPage(upstream = {}) {
           }
           return response('OK');
         }
+        case '/api/wifi-bridge/temp-allow': {
+          searchParams.delete('token');
+          const seconds = Number(searchParams.get('seconds'));
+          tempWrites.push(seconds);
+          if (seconds > 0) {
+            state.tempAllow = { active: true, remainingMs: seconds * 1000, totalMs: seconds * 1000 };
+          } else {
+            state.tempAllow = { active: false, remainingMs: 0, totalMs: 0 };
+          }
+          return response(JSON.stringify({
+            ok: true,
+            active: state.tempAllow.active,
+            remainingMs: state.tempAllow.remainingMs,
+          }));
+        }
         case '/api/auth':
           rejectDisable = false;
           return response('test-token');
@@ -88,7 +108,7 @@ async function loadPage(upstream = {}) {
   const hermes = vm.runInNewContext('({ applyHermes, applyHermesBlock, HERMES_DOMAIN })', context);
   await flush();
   return {
-    get, writes, state, hermes,
+    get, writes, state, hermes, tempWrites,
     rejectDisable() { rejectDisable = true; },
     stallStatus(stalled) { statusStalled = stalled; },
     statusReads() { return statusReads; },
@@ -219,6 +239,55 @@ test('hermes vehicle control opens only hermes-prd', async () => {
   hermes.applyHermes(false);
   assert.deepEqual(get('dnsAllow').value.split(' '), ['qq.com']);
   assert.deepEqual(get('dnsBlock').value.split(' '), [STREAM, X2, SIGNALING, HERMES]);
+});
+
+test('temporary api-prd allow confirms, counts down, and auto-blocks', async () => {
+  const page = await loadPage({ fsdMock: { enabled: false } });
+  const { get, tempWrites } = page;
+  get('tempAllowSec').value = '10';
+  get('tempAllowBtn').onclick();
+  assert.equal(get('tempAllowDialog').open, true);
+  assert.equal(get('tempAllowDialogSec').textContent, '10');
+  await get('tempAllowConfirmBtn').onclick();
+  await flush();
+  assert.deepEqual(tempWrites, [10]);
+  assert.match(get('tempAllowState').textContent, /剩余 10 秒/);
+  assert.equal(get('tempAllowStop').style.display, '');
+
+  page.tick(4000, 1000);
+  assert.match(get('tempAllowState').textContent, /剩余 6 秒/);
+
+  page.state.tempAllow = { active: false, remainingMs: 0, totalMs: 0 };
+  await page.refresh();
+  assert.match(get('tempAllowMsg').textContent, /已恢复黑名单阻断/);
+  assert.equal(get('tempAllowStop').style.display, 'none');
+  assert.equal(get('tempAllowBtn').disabled, false);
+});
+
+test('temporary api-prd allow is blocked while FSD is on and can be stopped early', async () => {
+  const fsdPage = await loadPage({ fsdMock: { enabled: true } });
+  const { get, tempWrites } = fsdPage;
+  await fsdPage.refresh();
+  assert.equal(get('tempAllowBtn').disabled, true);
+  assert.match(get('tempAllowState').textContent, /不生效/);
+  get('tempAllowBtn').onclick();
+  assert.equal(get('tempAllowDialog').open, false);
+  assert.match(get('tempAllowMsg').textContent, /FSD 虚拟服务器开启/);
+  assert.deepEqual(tempWrites, []);
+
+  const page = await loadPage({ fsdMock: { enabled: false } });
+  await page.refresh();
+  page.get('tempAllowSec').value = '5';
+  page.get('tempAllowBtn').onclick();
+  await page.get('tempAllowConfirmBtn').onclick();
+  await flush();
+  assert.deepEqual(page.tempWrites, [5]);
+  assert.equal(page.get('tempAllowStop').style.display, '');
+  await page.get('tempAllowStop').onclick();
+  await flush();
+  assert.deepEqual(page.tempWrites, [5, 0]);
+  assert.equal(page.get('tempAllowStop').style.display, 'none');
+  assert.match(page.get('tempAllowMsg').textContent, /已立即封禁/);
 });
 
 test('upstream shows the failing SSID, reason and next retry using the device timer', async () => {

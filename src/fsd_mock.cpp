@@ -678,8 +678,12 @@ void syncDnsRedirect() {
     enabledNow = gState.enabled;
     strlcpy(hostNow, gState.host, sizeof(hostNow));
     unlockState();
+    const bool redirectEnabled = gActive && enabledNow;
+    // The FSD hijack owns api-prd while it is active; a music-login temporary
+    // allow must not survive into (or overlap with) the hijack window.
+    if (redirectEnabled) dnsClearTempAllow();
     const IPAddress answer = WiFi.softAPIP();
-    dnsSetFsdRedirect(gActive && enabledNow, hostNow, answer);
+    dnsSetFsdRedirect(redirectEnabled, hostNow, answer);
 }
 
 bool persistSettings() {

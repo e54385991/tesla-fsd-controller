@@ -55,6 +55,12 @@ def check_static_contracts() -> None:
     dns_src = (ROOT / "include/mod_dns.h").read_text()
     assert "static_cast<uint32_t>(answer) != 0" in dns_src, "dnsSetFsdRedirect must reject 0.0.0.0"
     assert "vTaskDelay(pdMS_TO_TICKS(" in dns_src, "DNS waitForRequest must not busy-spin on error"
+    for needle in ("dnsSetTempAllow(", "dnsClearTempAllow(", "dnsTempAllowService(",
+                   "dnsTempAllowMatches(", "clampAnswerTtls("):
+        assert needle in dns_src, f"mod_dns.h missing temporary allow primitive {needle}"
+    assert "dnsClearTempAllow();" in FSD_SRC, "FSD hijack must cancel any api-prd temporary allow"
+    assert "/api/wifi-bridge/temp-allow" in MAIN_SRC, "management API must expose the temporary allow endpoint"
+    assert "dnsClearTempAllow();" in MAIN_SRC, "FSD enable must cancel the temporary allow window"
 
     pio = (ROOT / "platformio.ini").read_text()
     assert pio.count("-DIP_NAPT_TIMEOUT_MS_UDP=30000") == 4, "All 4 bridge envs must set 30s NAPT UDP timeout"
@@ -104,6 +110,8 @@ def check_static_contracts() -> None:
     ui_src = (ROOT / "include/web_ui_manage.h").read_text()
     for needle in ("cpu0Val", "cpu1Val", "memPct", "memUsedPct", "heapTotal"):
         assert needle in ui_src, f"web_ui_manage.h missing {needle}"
+    assert 'id="tempAllowSec"' in ui_src and 'id="tempAllowDialog"' in ui_src, \
+        "management page must expose the temporary allow controls"
 
 
 PREAMBLE = r'''
