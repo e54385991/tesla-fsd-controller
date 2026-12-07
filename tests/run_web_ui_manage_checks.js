@@ -14,6 +14,7 @@ async function loadPage(upstream = {}) {
   const intervals = new Map();
   const timeouts = new Map();
   const writes = [];
+  const fsdWrites = [];
   const tempWrites = [];
   const state = {
     dnsEnable: true, dnsAllow: 'example.com', dnsBlock: 'blocked.example',
@@ -94,6 +95,11 @@ async function loadPage(upstream = {}) {
             remainingMs: state.tempAllow.remainingMs,
           }));
         }
+        case '/api/fsd-mock/set': {
+          fsdWrites.push(Object.fromEntries(searchParams));
+          state.fsdMock.autoHermesOffOnHit = searchParams.get('autoHermesOffOnHit') === '1';
+          return response('{}');
+        }
         case '/api/auth':
           rejectDisable = false;
           return response('test-token');
@@ -108,7 +114,7 @@ async function loadPage(upstream = {}) {
   const hermes = vm.runInNewContext('({ applyHermes, applyHermesBlock, HERMES_DOMAIN })', context);
   await flush();
   return {
-    get, writes, state, hermes, tempWrites,
+    get, writes, fsdWrites, state, hermes, tempWrites,
     rejectDisable() { rejectDisable = true; },
     stallStatus(stalled) { statusStalled = stalled; },
     statusReads() { return statusReads; },
@@ -262,6 +268,24 @@ test('temporary api-prd allow confirms, counts down, and auto-blocks', async () 
   assert.match(get('tempAllowMsg').textContent, /已恢复黑名单阻断/);
   assert.equal(get('tempAllowStop').style.display, 'none');
   assert.equal(get('tempAllowBtn').disabled, false);
+});
+
+test('FSD auto-off for Hermes saves independently and the DNS switch reflects the change', async () => {
+  const domain = 'hermes-prd.vn.cloud.tesla.cn';
+  const page = await loadPage({ fsdMock: { enabled: true }, dnsAllow: 'example.com ' + domain });
+  const { get, state, fsdWrites } = page;
+  const input = get('fsdAutoHermesOff');
+  assert.equal(input.checked, false);
+  assert.equal(get('hermesControl').checked, true);
+  input.checked = true;
+  await input.onchange();
+  assert.deepEqual(fsdWrites, [{ autoHermesOffOnHit: '1' }]);
+  state.dnsAllow = 'example.com';
+  state.dnsBlock = 'blocked.example ' + domain;
+  await page.refresh();
+  assert.equal(input.checked, true);
+  assert.equal(get('hermesControl').checked, false);
+  assert.match(get('dnsBlock').value, /hermes-prd/);
 });
 
 test('temporary api-prd allow is blocked while FSD is on and can be stopped early', async () => {

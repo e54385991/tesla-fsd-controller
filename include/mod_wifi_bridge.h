@@ -32,20 +32,9 @@ extern "C" {
 // Defined in main.cpp: restart the AP on channel 1 when AP-only mode is active.
 extern void wifiBridgeForceApChannel1();
 
-static constexpr uint32_t UPSTREAM_RETRY_THROTTLED_MS = 60000;
+static constexpr uint32_t UPSTREAM_RETRY_DELAY_MS = 15000;
 static constexpr uint32_t UPSTREAM_CONNECT_TIMEOUT_MS = 12000;
-static constexpr uint32_t UPSTREAM_FAST_RETRY_DELAY_MS = 2000;
 static constexpr uint8_t  MAX_UPSTREAM_NETWORKS = 10;
-
-// Exponential-backoff schedule for repeated upstream connect failures.
-// Indexed by consecutiveFailures - 1 and clamped to the last entry.
-// Keep Arduino automatic reconnection disabled so the bridge owns the delays.
-// Reset to 0 on successful connect or when the user re-saves the network list.
-static constexpr uint32_t kUpstreamBackoffMs[] = {
-    3000, 8000, 15000, 30000, 60000, 120000, 300000
-};
-static constexpr uint8_t kUpstreamBackoffSteps =
-    sizeof(kUpstreamBackoffMs) / sizeof(kUpstreamBackoffMs[0]);
 
 struct SavedUpstreamNetwork {
     char    ssid[33]    = {};
@@ -81,11 +70,10 @@ struct UpstreamWiFiConfig {
     uint32_t             connectStartMillis     = 0;
     uint32_t             nextRetryMillis        = 0;
     uint32_t             lastConnectedSyncMillis = 0;
-    uint8_t              consecutiveFailures    = 0;
     int8_t               preferredIndex         = -1;  // last network that connected; tried first after apply/boot
     UpstreamState        state                  = UpstreamState::Disabled;
     UpstreamScan         scan                   = UpstreamScan::Idle;
-    bool                 fastRetryPending       = false;
+    bool                 retrySameNetwork       = false;
     bool                 pendingDisconnectEvent = false;
     uint8_t              pendingDisconnectReason = 0;
     UpstreamFailureInfo  lastFailure;
@@ -327,18 +315,6 @@ static inline const char* wifiBridgeDisconnectReasonText(uint8_t reason) {
     }
 }
 
-static inline uint32_t wifiBridgeComputeBackoffMs(uint8_t failureIndex,
-                                                  bool hasApStations,
-                                                  bool thermalThrottled) {
-    const uint8_t step = failureIndex < kUpstreamBackoffSteps ? failureIndex : kUpstreamBackoffSteps - 1;
-    const uint32_t delayMs = kUpstreamBackoffMs[step];
-    // After the second consecutive failure, limit off-channel time when the AP has clients.
-    if ((thermalThrottled || (hasApStations && failureIndex > 0)) && delayMs < UPSTREAM_RETRY_THROTTLED_MS) {
-        return UPSTREAM_RETRY_THROTTLED_MS;
-    }
-    return delayMs;
-}
-
 static inline void wifiBridgeOnEvent(arduino_event_t* ev) {
     if (!ev) return;
     portENTER_CRITICAL(&gWifiBridgeMux);
@@ -430,8 +406,6 @@ static inline int32_t wifiBridgeTimeUntil(uint32_t deadline, uint32_t now) {
 }
 
 static inline void wifiBridgeScheduleRetry(uint32_t now, UpstreamFailure kind, bool retrySame = false) {
-    const bool hasApClients = WiFi.softAPgetStationNum() > 0;
-    const bool throttled = thermalThrottleActive();
     portENTER_CRITICAL(&gWifiBridgeMux);
     if (gWifiBridgeCfg.applyRequested || !gWifiBridgeCfg.enabled) {
         portEXIT_CRITICAL(&gWifiBridgeMux);
@@ -458,21 +432,14 @@ static inline void wifiBridgeScheduleRetry(uint32_t now, UpstreamFailure kind, b
         else network.lastChannel = 0;
     }
     gWifiBridgeCfg.state = UpstreamState::RetryWait;
-    gWifiBridgeCfg.fastRetryPending = retrySame;
-    uint32_t delayMs = UPSTREAM_FAST_RETRY_DELAY_MS;
-    if (!retrySame) {
-        if (gWifiBridgeCfg.consecutiveFailures < kUpstreamBackoffSteps) {
-            ++gWifiBridgeCfg.consecutiveFailures;
-        }
-        delayMs = wifiBridgeComputeBackoffMs(gWifiBridgeCfg.consecutiveFailures - 1, hasApClients, throttled);
-    }
-    gWifiBridgeCfg.nextRetryMillis = now + delayMs;
+    gWifiBridgeCfg.retrySameNetwork = retrySame;
+    gWifiBridgeCfg.nextRetryMillis = now + UPSTREAM_RETRY_DELAY_MS;
     portEXIT_CRITICAL(&gWifiBridgeMux);
 
     gDnsFilter.clearCache();
     if (kind != UpstreamFailure::IpLost) {
         // The Arduino core can retry its first failure even with autoReconnect
-        // disabled. Cancel that attempt so the bridge's backoff still applies.
+        // disabled. Cancel that attempt so the bridge owns the retry interval.
         WiFi.disconnectAsync(false, false);
     }
 }
@@ -489,11 +456,11 @@ static inline void wifiBridgeStartConnect(uint32_t now) {
     // Rotate through saved networks without an extra full-channel scan.
     const int index = wifiBridgeValidNetworkIndex(gWifiBridgeCfg.nextTryIndex) ? gWifiBridgeCfg.nextTryIndex : 0;
     network = gWifiBridgeCfg.networks[index];
-    const int32_t channel = gWifiBridgeCfg.fastRetryPending && network.lastChannel <= 13 ? network.lastChannel : 0;
+    const int32_t channel = gWifiBridgeCfg.retrySameNetwork && network.lastChannel <= 13 ? network.lastChannel : 0;
     gWifiBridgeCfg.activeIndex = index;
     gWifiBridgeCfg.nextTryIndex = (index + 1) % gWifiBridgeCfg.networkCount;
     gWifiBridgeCfg.state = UpstreamState::Connecting;
-    gWifiBridgeCfg.fastRetryPending = false;
+    gWifiBridgeCfg.retrySameNetwork = false;
     gWifiBridgeCfg.connectStartMillis = now;
     portEXIT_CRITICAL(&gWifiBridgeMux);
 
@@ -522,8 +489,7 @@ static inline void wifiBridgeResetConnection(UpstreamState state) {
     gWifiBridgeCfg.activeIndex = -1;
     gWifiBridgeCfg.nextTryIndex = wifiBridgeValidNetworkIndex(gWifiBridgeCfg.preferredIndex)
         ? static_cast<uint8_t>(gWifiBridgeCfg.preferredIndex) : 0;
-    gWifiBridgeCfg.consecutiveFailures = 0;
-    gWifiBridgeCfg.fastRetryPending = false;
+    gWifiBridgeCfg.retrySameNetwork = false;
     gWifiBridgeCfg.pendingDisconnectEvent = false;
     gWifiBridgeCfg.lastFailure = {};
 }
@@ -561,8 +527,7 @@ static inline void wifiBridgeServiceConnected(uint32_t now) {
     if (gWifiBridgeCfg.state != UpstreamState::Connected) {
         gWifiBridgeCfg.state = UpstreamState::Connected;
         gWifiBridgeCfg.lastFailure = {};
-        gWifiBridgeCfg.consecutiveFailures = 0;
-        gWifiBridgeCfg.fastRetryPending = false;
+        gWifiBridgeCfg.retrySameNetwork = false;
         ++gWifiBridgeCfg.connectSuccessCount;
     } else if (now - gWifiBridgeCfg.lastConnectedSyncMillis < 5000u) {
         portEXIT_CRITICAL(&gWifiBridgeMux);
@@ -934,9 +899,6 @@ static inline void wifiBridgeSaveConfig() {
         }
     }
     free(snapNetworks);
-    p.putBool("ub_dnsEn", gDnsFilterCfg.enabled);
-    p.putString("ub_allow", gDnsFilterCfg.allowlist);
-    p.putString("ub_block", gDnsFilterCfg.blocklist);
     const uint8_t ipMode = dnsIpPolicyGetMode();
     p.putBool("ub_ipBlk", ipMode != 0);
     p.putUChar("ub_ipMod", ipMode);

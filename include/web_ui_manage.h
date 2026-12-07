@@ -159,6 +159,7 @@ dialog.box{color:#e6edf3}dialog::backdrop{background:rgba(0,0,0,.72)}
   <section class="fsd-only"><h2>FSD 虚拟服务器</h2><div class="body">
     <label><input type="checkbox" id="fsdEn"> 启动 FSD 虚拟服务器（/feature_configuration，默认关闭）</label>
     <label><input type="checkbox" id="fsdAutoOff"> 下发成功后延迟 2 分钟自动关闭（默认关闭，非阻塞）</label>
+    <label><input type="checkbox" id="fsdAutoHermesOff"> 下发成功后自动关闭 Hermes 远程车控</label>
     <label>模式</label><select id="fsdMode"><option value="reply">reply（本地回包）</option><option value="observe">observe（只记录并转发）</option></select>
     <div class="dim" id="fsdHealth" style="font-size:12px;margin-top:6px">监听状态：--</div>
     <button class="primary" id="fsdSave">保存 FSD 虚拟服务器设置</button>
@@ -570,6 +571,8 @@ async function refresh(){
     document.getElementById('resetCard').textContent=d.resetReason||'--';
     document.getElementById('fsdEn').checked=!!f.enabled;
     document.getElementById('fsdAutoOff').checked=f.autoOffOnHit!==false;
+    var autoHermesOff=document.getElementById('fsdAutoHermesOff');
+    if(!autoHermesOff.disabled) autoHermesOff.checked=!!f.autoHermesOffOnHit;
     document.getElementById('fsdMode').value=f.mode==='observe'?'observe':'reply';
     var fh='443:'+(f.fsd443?'监听中':'未监听')+' · 4567:'+(f.fsd4567?'监听中':'未监听')+
       ' · DNS劫持:'+(f.active&&f.enabled?'开':'关')+
@@ -834,6 +837,22 @@ async function saveFsd(){
   if(r.status===403)showPin();
   setTimeout(refresh,450);
 }
+async function saveAutoHermesOff(){
+  var input=document.getElementById('fsdAutoHermesOff');
+  var checked=input.checked;
+  input.disabled=true;
+  try{
+    var r=await fetch(q('/api/fsd-mock/set?autoHermesOffOnHit='+(checked?1:0)),{cache:'no-store'});
+    if(r.status===403) showPin();
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    setMsg('fsdMsg','已保存车控自动关闭设置',true);
+  }catch(e){
+    input.checked=!checked;
+    setMsg('fsdMsg','保存车控自动关闭设置失败',false);
+  }finally{
+    input.disabled=false;
+  }
+}
 async function otaUpload(){
   var f=document.getElementById('otaFile').files[0]; if(!f){setMsg('otaMsg','请选择 .bin',false);return;}
   var fd=new FormData();fd.append('firmware',f);setMsg('otaMsg','上传中…',null);
@@ -868,6 +887,7 @@ tempAllowDialog.addEventListener('cancel',function(e){e.preventDefault();closeTe
 document.getElementById('fsdSave').onclick=saveFsd;
 document.getElementById('fsdEn').onchange=saveFsd;
 document.getElementById('fsdAutoOff').onchange=saveFsd;
+document.getElementById('fsdAutoHermesOff').onchange=saveAutoHermesOff;
 document.getElementById('fsdMode').onchange=saveFsd;
 document.getElementById('upEn').onchange=function(){saveUpstream(this.checked);};
 dnsSwitch.onchange=toggleDns;

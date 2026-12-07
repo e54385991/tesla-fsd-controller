@@ -24,11 +24,13 @@
 #include <lwip/sockets.h>
 #include <mbedtls/ssl.h>
 
+#include <atomic>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <strings.h>
 #include <time.h>
@@ -44,6 +46,7 @@ namespace {
 
 constexpr uint32_t kSettingsMagic = 0x46444D32;  // "FDM2"
 constexpr uint8_t kSettingFlagAutoOffSet = 0x01;
+constexpr uint8_t kSettingFlagAutoHermesOff = 0x02;
 constexpr char kPayloadPath[] = "/fsd_payload.json";
 constexpr char kPayloadTempPath[] = "/fsd_payload.tmp";
 constexpr char kPayloadBackupPath[] = "/fsd_payload.bak";
@@ -90,6 +93,7 @@ static_assert(sizeof(Settings) == 4 + 4 + kHostCapacity, "Settings NVS layout mu
 struct State {
     bool enabled = false;
     bool autoOffOnHit = false;
+    bool autoHermesOffOnHit = false;
     Mode mode = Mode::Reply;
     char host[kHostCapacity] =
         "api-prd.vn.cloud.tesla.cn mothership.vn.teslamotors.com mothership.vn.cloud.tesla.cn";
@@ -118,6 +122,8 @@ struct LastResponse {
 
 State gState;
 SemaphoreHandle_t gStateMutex = nullptr;
+std::mutex gSettingsWriteMutex;
+std::atomic<bool> gAutoHermesOffRequested{false};
 bool gActive = false;
 
 // Cold diagnostic rings allocated PSRAM-first in begin() (safe internal-RAM
@@ -686,21 +692,29 @@ void syncDnsRedirect() {
     dnsSetFsdRedirect(redirectEnabled, hostNow, answer);
 }
 
-bool persistSettings() {
+Settings snapshotSettings() {
     Settings settings;
     lockState();
     settings.enabled = gState.enabled ? 1 : 0;
     settings.mode = static_cast<uint8_t>(gState.mode);
-    settings.flags = kSettingFlagAutoOffSet;
+    if (gState.autoHermesOffOnHit) settings.flags |= kSettingFlagAutoHermesOff;
     settings.autoOffOnHit = gState.autoOffOnHit ? 1 : 0;
     strlcpy(settings.host, gState.host, sizeof(settings.host));
     unlockState();
+    return settings;
+}
 
+bool writeSettings(const Settings& settings) {
     Preferences prefs;
     if (!prefs.begin("fsdmock", false)) return false;
     const size_t written = prefs.putBytes("cfg", &settings, sizeof(settings));
     prefs.end();
     return written == sizeof(settings);
+}
+
+bool persistSettings() {
+    const std::lock_guard<std::mutex> writeLock(gSettingsWriteMutex);
+    return writeSettings(snapshotSettings());
 }
 
 // Snapshot the ring under the mutex, then write outside it (NVS may block).
@@ -2031,6 +2045,7 @@ void begin() {
             gState.autoOffOnHit = (settings.flags & kSettingFlagAutoOffSet) != 0
                 ? (settings.autoOffOnHit != 0)
                 : false;
+            gState.autoHermesOffOnHit = (settings.flags & kSettingFlagAutoHermesOff) != 0;
             gState.mode = settings.mode == static_cast<uint8_t>(Mode::Observe) ? Mode::Observe : Mode::Reply;
             if (validHostList(settings.host)) {
                 if (strcasecmp(settings.host, kLegacyDefaultHosts) == 0) {
@@ -2184,7 +2199,6 @@ esp_err_t handleRequest(httpd_req_t* request) {
     unlockState();
 
     const bool chunked = isChunkedRequest(request);
-    const bool triggerAutoOff = autoOff && request->method != HTTP_HEAD;
     char statusLine[32];
     httpd_resp_set_status(request, formatStatusLine(200, statusLine));
     httpd_resp_set_type(request, "application/json");
@@ -2207,8 +2221,11 @@ esp_err_t handleRequest(httpd_req_t* request) {
     copyPrintable(reinterpret_cast<const uint8_t*>(body), bytes, hit.respHead, sizeof(hit.respHead));
     recordHit(hit, body);
     mem_alloc::psramPreferFree(body);
-    if (result == ESP_OK && triggerAutoOff) {
-        client_config::scheduleAutoOff();
+    if (result == ESP_OK && request->method != HTTP_HEAD) {
+        if (autoOff) client_config::scheduleAutoOff();
+        lockState();
+        if (gState.autoHermesOffOnHit) gAutoHermesOffRequested.store(true);
+        unlockState();
     }
     return (result != ESP_OK || chunked) ? ESP_FAIL : ESP_OK;
 }
@@ -2236,6 +2253,17 @@ bool autoOffOnHit() {
     const bool value = gState.autoOffOnHit;
     unlockState();
     return value;
+}
+
+bool autoHermesOffOnHit() {
+    lockState();
+    const bool value = gState.autoHermesOffOnHit;
+    unlockState();
+    return value;
+}
+
+bool takeAutoHermesOffRequest() {
+    return gAutoHermesOffRequested.exchange(false);
 }
 
 Mode mode() {
@@ -2299,6 +2327,20 @@ bool setAutoOffOnHit(bool value) {
     gState.autoOffOnHit = value;
     unlockState();
     return persistSettings();
+}
+
+bool setAutoHermesOffOnHit(bool value) {
+    const std::lock_guard<std::mutex> writeLock(gSettingsWriteMutex);
+    Settings settings = snapshotSettings();
+    if (value) settings.flags |= kSettingFlagAutoHermesOff;
+    else settings.flags &= ~kSettingFlagAutoHermesOff;
+    if (!writeSettings(settings)) return false;
+
+    lockState();
+    gState.autoHermesOffOnHit = value;
+    if (!value) gAutoHermesOffRequested.store(false);
+    unlockState();
+    return true;
 }
 
 bool setMode(const char* value) {
@@ -2501,6 +2543,7 @@ static bool readRecentHandshake(size_t index, Handshake& out);
 void appendStatusJson(Print& out) {
     bool enabledNow;
     bool autoOffNow;
+    bool autoHermesOffNow;
     Mode modeNow;
     char hostNow[kHostCapacity];
     char md5Now[33];
@@ -2509,6 +2552,7 @@ void appendStatusJson(Print& out) {
     lockState();
     enabledNow = gState.enabled;
     autoOffNow = gState.autoOffOnHit;
+    autoHermesOffNow = gState.autoHermesOffOnHit;
     modeNow = gState.mode;
     strlcpy(hostNow, gState.host, sizeof(hostNow));
     strlcpy(md5Now, gState.md5, sizeof(md5Now));
@@ -2525,6 +2569,7 @@ void appendStatusJson(Print& out) {
     out.print(",\"active\":"); out.print(gActive ? "true" : "false");
     out.print(",\"enabled\":"); out.print(enabledNow ? "true" : "false");
     out.print(",\"autoOffOnHit\":"); out.print(autoOffNow ? "true" : "false");
+    out.print(",\"autoHermesOffOnHit\":"); out.print(autoHermesOffNow ? "true" : "false");
     out.print(",\"autoOffPending\":"); out.print(client_config::autoOffPending() ? "true" : "false");
     out.print(",\"autoOffRemainingSec\":"); out.print(static_cast<unsigned long>(client_config::autoOffRemainingSec()));
     out.print(",\"autoDisabledCount\":"); out.print(static_cast<unsigned long>(autoDisabledCount()));

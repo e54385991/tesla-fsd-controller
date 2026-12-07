@@ -63,7 +63,9 @@ textarea{height:300px;resize:vertical}
     <button class="btn primary" id="fsdToggleBtn" type="button">启动 FSD 虚拟服务器</button>
     <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer"><input type="checkbox" id="fsdEn"> 启用 FSD 虚拟服务器（默认关闭）</label>
     <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer"><input type="checkbox" id="fsdAutoOff"> 下发成功后延迟 2 分钟自动关闭（默认关闭）</label>
+    <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer"><input type="checkbox" id="fsdAutoHermesOff"> 下发成功后自动关闭 Hermes 远程车控</label>
     <span class="dim" id="fsdHealth" style="font-size:12px">443/4567：--</span>
+    <span id="fsdOptionsMsg" role="status"></span>
   </div></section>
   <div class="grid">
     <div class="card"><div class="k">拦截次数 feature_configuration</div><div class="v" id="cHits">--</div></div>
@@ -255,6 +257,8 @@ function render(st,hits,hs,cfg,tlList,payloadText){
     toggleBtn.className='btn '+(fm.enabled?'red':'primary');
   }
   document.getElementById('fsdAutoOff').checked=fm.autoOffOnHit!==false;
+  var autoHermesOff=document.getElementById('fsdAutoHermesOff');
+  if(!autoHermesOff.disabled) autoHermesOff.checked=!!fm.autoHermesOffOnHit;
   var fh='443:'+(fm.fsd443?'监听中':'未监听')+' · 4567:'+(fm.fsd4567?'监听中':'未监听')+
     (fm.autoOffPending?(' · 倒计时:'+(fm.autoOffRemainingSec||0)+'s'):'')+
     (fm.recoveries?(' · 自复:'+fm.recoveries+'次'):'')+
@@ -434,6 +438,22 @@ async function toggleFsdOpts(){
   if(r.status===403){ showPin(); return; }
   setTimeout(refresh,450);
 }
+async function saveAutoHermesOff(){
+  var input=document.getElementById('fsdAutoHermesOff');
+  var checked=input.checked;
+  input.disabled=true;
+  try{
+    var r=await fetch(q('/api/fsd-mock/set?autoHermesOffOnHit='+(checked?1:0)),{cache:'no-store'});
+    if(r.status===403) showPin();
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    setMsg('fsdOptionsMsg','已保存车控自动关闭设置',true);
+  }catch(e){
+    input.checked=!checked;
+    setMsg('fsdOptionsMsg','保存车控自动关闭设置失败',false);
+  }finally{
+    input.disabled=false;
+  }
+}
 async function fsdToggle(){
   var cb=document.getElementById('fsdEn');
   cb.checked=!cb.checked;
@@ -442,6 +462,7 @@ async function fsdToggle(){
 document.getElementById('fsdToggleBtn').onclick=fsdToggle;
 document.getElementById('fsdEn').onchange=toggleFsdOpts;
 document.getElementById('fsdAutoOff').onchange=toggleFsdOpts;
+document.getElementById('fsdAutoHermesOff').onchange=saveAutoHermesOff;
 document.getElementById('addBtn').onclick=addRow;
 document.getElementById('saveBtn').onclick=savePayload;
 document.getElementById('reloadBtn').onclick=function(){ editing=false; editorLoaded=false; refresh(); };

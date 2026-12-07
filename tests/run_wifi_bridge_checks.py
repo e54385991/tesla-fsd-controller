@@ -3,11 +3,11 @@
 
 Compiles production functions extracted from include/mod_wifi_bridge.h against
 a minimal host stub (with ASan + UBSan) to verify:
-  * 12 s connect/DHCP timeout does not abort in-flight handshakes at 3 s
+  * 12 s connect/DHCP timeout allows in-flight handshakes to complete
   * STA_DISCONNECTED events end attempts immediately and classify transient vs
-    non-transient reasons (2 s fast same-SSID channel-hint retry vs backoff)
+    non-transient reasons (same-SSID channel hint vs network rotation)
   * Async scan running pauses reconnect attempts
-  * AP clients connected enforce >= 60 s backoff after failure
+  * The retry wait is always 15 s, including when AP clients are connected
   * wifiBridgeRemoveNetwork keeps preferredIndex/activeIndex/nextTryIndex coherent
   * First boot and a reboot with saved DNS settings publish the AP policy inputs
   * FSD mock defaults to disabled and Wi-Fi bridge sets autoReconnect(false)
@@ -192,9 +192,7 @@ static int esp_wifi_get_channel(uint8_t* ch, wifi_second_chan_t* sec) {
 static uint32_t gNowMs = 0;
 static uint32_t millis() { return gNowMs; }
 static bool gThermalProtect = false;
-static bool gThermalThrottle = false;
 static bool thermalProtectActive() { return gThermalProtect; }
-static bool thermalThrottleActive() { return gThermalThrottle; }
 static int gForceCh1Calls = 0;
 void wifiBridgeForceApChannel1() { ++gForceCh1Calls; }
 
@@ -397,7 +395,6 @@ int main() {
     serviceUpstreamWiFi();
     assert(wifiBridgeGetStatus().state == UpstreamState::Connected);
     assert(gWifiBridgeCfg.networks[0].lastChannel == 11);
-    assert(gWifiBridgeCfg.consecutiveFailures == 0);
     assert(WiFi.ssidCalls == ssidBefore + 1);
     // Subsequent 10 ms ticks while connected must NOT poll WiFi.SSID() until 5 s elapses.
     gNowMs = 13010;
@@ -409,61 +406,61 @@ int main() {
     serviceUpstreamWiFi();
     assert(WiFi.ssidCalls == ssidBefore + 2);
 
-    // 4. Transient BEACON_TIMEOUT while connected -> 2 s fast retry on SAME SSID + ch 11.
+    // 4. Transient BEACON_TIMEOUT while connected -> same SSID + ch 11 after 15 s.
     WiFi.st = WL_DISCONNECTED;
     gNowMs = 20000;
     fireDisconnect(WIFI_REASON_BEACON_TIMEOUT, "PhoneB");
     serviceUpstreamWiFi();
     assert(gDnsFilter.clearCalls >= 1);
-    assert(gWifiBridgeCfg.fastRetryPending);
+    assert(gWifiBridgeCfg.retrySameNetwork);
     auto upstream = wifiBridgeGetStatus();
-    assert(upstream.state == UpstreamState::RetryWait && upstream.retryInMs == 2000);
+    assert(upstream.state == UpstreamState::RetryWait && upstream.retryInMs == 15000);
     assert(upstream.lastFailure.reason == WIFI_REASON_BEACON_TIMEOUT);
     assert(strcmp(upstream.retrySsid, "PhoneB") == 0);
-    gNowMs = 21999;
+    gNowMs = 34999;
     serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 1);
     assert(wifiBridgeGetStatus().retryInMs == 1);
-    gNowMs = 22000;
+    gNowMs = 35000;
     serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 2);
     assert(WiFi.begins[1].ssid == "PhoneB" && WiFi.begins[1].channel == 11);
 
-    // 5. Fast retry fails with NO_AP_FOUND while AP client is attached -> clears ch hint,
-    //    and after second failure enforces >= 60 s AP-client protection backoff.
+    // 5. NO_AP_FOUND clears the channel hint and keeps a 15 s wait with an AP client.
     WiFi.apStations = 1;
-    gNowMs = 23000;
+    gNowMs = 36000;
     fireDisconnect(WIFI_REASON_NO_AP_FOUND, "PhoneB");
     serviceUpstreamWiFi();
     assert(gWifiBridgeCfg.networks[0].lastChannel == 0);
-    assert(gWifiBridgeCfg.consecutiveFailures == 1);
     upstream = wifiBridgeGetStatus();
-    assert(upstream.retryInMs == 3000);  // first failure
+    assert(upstream.retryInMs == 15000);
     assert(strcmp(upstream.retrySsid, "BackupD") == 0);
     assert(strcmp(upstream.lastFailure.ssid, "PhoneB") == 0);
 
     // Async scan running pauses retry even past deadline.
     assert(wifiBridgeStartScan() == UpstreamScanResult::Started);
-    gNowMs = 30000;
+    gNowMs = 52000;
     serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 2);
     assert(wifiBridgeGetStatus().state == UpstreamState::WaitingForScan);
     assert(strcmp(wifiBridgeGetStatus().retrySsid, "BackupD") == 0);
 
-    // Scan finishes -> retries BackupD; fails with AUTH_FAIL -> >= 60 s throttle with AP client.
+    // BackupD fails with AUTH_FAIL and uses the same 15 s wait.
     WiFi.scanState = WIFI_SCAN_FAILED;
     serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 3);
     assert(WiFi.begins[2].ssid == "BackupD" && WiFi.begins[2].channel == 0);
-    gNowMs = 31000;
+    gNowMs = 53000;
     fireDisconnect(WIFI_REASON_AUTH_FAIL, "BackupD");
     serviceUpstreamWiFi();
-    assert(gWifiBridgeCfg.consecutiveFailures == 2);
-    assert(wifiBridgeGetStatus().retryInMs == 60000);
+    assert(wifiBridgeGetStatus().retryInMs == 15000);
     assert(wifiBridgeGetStatus().lastFailure.reason == WIFI_REASON_AUTH_FAIL);
 
     // 6. Connect timeout (12 s) cleanly aborts a stalled DHCP attempt.
-    gNowMs = 91000;
+    gNowMs = 67999;
+    serviceUpstreamWiFi();
+    assert(WiFi.begins.size() == 3 && wifiBridgeGetStatus().retryInMs == 1);
+    gNowMs = 68000;
     serviceUpstreamWiFi();
     assert(WiFi.begins.size() == 4);
     assert(wifiBridgeGetStatus().state == UpstreamState::Connecting);
@@ -471,7 +468,7 @@ int main() {
     const int discBefore = WiFi.disconnectCalls;
     WiFi.apStations = 0;
     WiFi.st = WL_IDLE_STATUS;
-    gNowMs = 91000 + UPSTREAM_CONNECT_TIMEOUT_MS;
+    gNowMs = 68000 + UPSTREAM_CONNECT_TIMEOUT_MS;
     serviceUpstreamWiFi();
     upstream = wifiBridgeGetStatus();
     assert(upstream.state == UpstreamState::RetryWait && upstream.retryInMs == 15000);
@@ -483,18 +480,18 @@ int main() {
     fireDisconnect(WIFI_REASON_AUTH_FAIL, "PhoneB");
     serviceUpstreamWiFi();
     upstream = wifiBridgeGetStatus();
-    assert(upstream.retryInMs == 14999 && gWifiBridgeCfg.consecutiveFailures == 3);
+    assert(upstream.retryInMs == 14999);
     assert(upstream.lastFailure.kind == UpstreamFailure::DhcpTimeout && upstream.disconnectCount == 3);
 
-    // 7. Immediate driver rejection uses the real backoff, even if its deadline wraps to zero.
+    // 7. Immediate driver rejection uses the fixed delay even when the deadline wraps to zero.
     WiFi.scanAccepted = false;
     assert(wifiBridgeStartScan() == UpstreamScanResult::Failed);
     WiFi.connectAccepted = false;
-    gNowMs = UINT32_MAX - 2999;
+    gNowMs = UINT32_MAX - 14999;
     wifiBridgeRequestApply();
     serviceUpstreamWiFi();
     upstream = wifiBridgeGetStatus();
-    assert(upstream.state == UpstreamState::RetryWait && upstream.retryInMs == 3000);
+    assert(upstream.state == UpstreamState::RetryWait && upstream.retryInMs == 15000);
     assert(upstream.lastFailure.kind == UpstreamFailure::StartFailed);
     assert(gWifiBridgeCfg.nextRetryMillis == 0);
     const size_t starts = WiFi.begins.size();
@@ -508,6 +505,7 @@ int main() {
     gNowMs = 12000;
     serviceUpstreamWiFi();
     assert(wifiBridgeGetStatus().lastFailure.kind == UpstreamFailure::ConnectTimeout);
+    assert(wifiBridgeGetStatus().retryInMs == 15000);
 
     // 8. Thermal protection suspends an existing retry and resumes on the preferred network.
     gThermalProtect = true;
@@ -529,7 +527,7 @@ int main() {
     WiFi.st = WL_IDLE_STATUS;
     serviceUpstreamWiFi();
     assert(wifiBridgeGetStatus().lastFailure.kind == UpstreamFailure::IpLost);
-    assert(wifiBridgeGetStatus().retryInMs == 2000);
+    assert(wifiBridgeGetStatus().retryInMs == 15000);
     WiFi.st = WL_CONNECTED;
     ++gNowMs;
     serviceUpstreamWiFi();
@@ -539,8 +537,8 @@ int main() {
     WiFi.st = WL_DISCONNECTED;
     serviceUpstreamWiFi();
     upstream = wifiBridgeGetStatus();
-    assert(upstream.lastFailure.kind == UpstreamFailure::LinkLost && upstream.retryInMs == 2000);
-    gNowMs += 2000;
+    assert(upstream.lastFailure.kind == UpstreamFailure::LinkLost && upstream.retryInMs == 15000);
+    gNowMs += 15000;
     serviceUpstreamWiFi();
     assert(WiFi.begins.size() == starts + 3 && WiFi.begins.back().ssid == "PhoneB");
     assert(WiFi.begins.back().channel == gFakeChannel);
@@ -550,12 +548,7 @@ int main() {
     assert(wifiBridgeGetStatus().state == UpstreamState::Disabled);
     assert(wifiBridgeGetStatus().lastFailure.kind == UpstreamFailure::None);
 
-    // Backoff policy and status code mappings.
-    assert(wifiBridgeComputeBackoffMs(0, false, false) == 3000);
-    assert(wifiBridgeComputeBackoffMs(1, false, false) == 8000);
-    assert(wifiBridgeComputeBackoffMs(1, true, false) == 60000);
-    assert(wifiBridgeComputeBackoffMs(0, false, true) == 60000);
-    assert(wifiBridgeComputeBackoffMs(99, false, false) == 300000);
+    // Status code mappings.
     assert(strcmp(wifiBridgeDisconnectReasonText(WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD), "security_mismatch") == 0);
     assert(strcmp(wifiBridgeDisconnectReasonText(WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD), "signal_too_weak") == 0);
     assert(strcmp(wifiBridgeDisconnectReasonText(250), "other") == 0);
@@ -611,7 +604,6 @@ def main() -> None:
         "static inline bool wifiBridgeIsInactive(",
         "static inline bool wifiBridgeIsTransientDisconnect(",
         "static inline const char* wifiBridgeDisconnectReasonText(",
-        "static inline uint32_t wifiBridgeComputeBackoffMs(",
         "static inline void wifiBridgeOnEvent(",
         "static inline UpstreamScanResult wifiBridgeStartScan(",
         "static inline int16_t wifiBridgeScanResult(",
@@ -630,7 +622,7 @@ def main() -> None:
         "static inline const char* wifiBridgeFailureName(",
         "static inline size_t wifiBridgeDnsRuleCount(",
     ]
-    declarations = BRIDGE_SRC[BRIDGE_SRC.index("static constexpr uint32_t UPSTREAM_RETRY_THROTTLED_MS"):
+    declarations = BRIDGE_SRC[BRIDGE_SRC.index("static constexpr uint32_t UPSTREAM_RETRY_DELAY_MS"):
                               BRIDGE_SRC.index("static bool               gNatEnabled")]
     extracted = declarations + "\n".join(extract_function(BRIDGE_SRC, s) for s in signatures)
     load_signature = "static inline void wifiBridgeLoadConfig("

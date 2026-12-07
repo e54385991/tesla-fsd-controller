@@ -19,9 +19,11 @@
 #include <dhcpserver/dhcpserver.h>
 #include <esp_wifi.h>
 #include <lwip/sockets.h>
+#include <nvs.h>
 #include <SPIFFS.h>
 #include <sys/time.h>
 #include <cctype>
+#include <mutex>
 
 #ifndef WIFI_BRIDGE_ENABLED
 #error "This firmware requires WIFI_BRIDGE_ENABLED (CAN injection has been removed)."
@@ -104,6 +106,7 @@ static AsyncWebServer server(kManagementPort);
 static Preferences    prefs;
 static volatile bool  otaPendingRestart = false;
 static TaskHandle_t   gDnsFilterTask    = nullptr;
+static std::mutex     gDnsConfigMutex;
 
 // Persist restart reason to NVS so it survives ANY reboot type (sw/panic/wdt/brownout).
 // Read back in setup() → logged as "prev: <reason>". Cleared after read.
@@ -697,9 +700,34 @@ void wifiBridgeForceApChannel1() {
     Serial.printf("[wifi] AP forced to channel 1 (was %u)\n", static_cast<unsigned>(channel));
 }
 
+// Call with gDnsConfigMutex held. Write the block rule before removing the allow rule.
+static bool wifiBridgeSaveDnsConfig() {
+    nvs_handle_t handle;
+    if (nvs_open("fsd", NVS_READWRITE, &handle) != ESP_OK) return false;
+    const bool ok = nvs_set_str(handle, "ub_block", gDnsFilterCfg.blocklist) == ESP_OK &&
+                    nvs_set_str(handle, "ub_allow", gDnsFilterCfg.allowlist) == ESP_OK &&
+                    nvs_set_u8(handle, "ub_dnsEn", gDnsFilterCfg.enabled) == ESP_OK &&
+                    nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+    return ok;
+}
+
 #ifdef CLIENT_CONFIG_HTTPS_ENABLED
 void wifiBridgeLog(const char* msg) {
     if (msg && msg[0]) addDiagLog(bootUptimeSeconds(), msg);
+}
+
+static void serviceAutoHermesOff() {
+    if (!fsd_mock::takeAutoHermesOffRequest()) return;
+    static bool savePending = false;
+    {
+        const std::lock_guard<std::mutex> lock(gDnsConfigMutex);
+        const bool changed = dnsBlockHermesControl(gDnsFilterCfg);
+        if (!changed && !savePending) return;
+        savePending = !wifiBridgeSaveDnsConfig();
+    }
+    wifiBridgeLog(savePending ? "FSD delivered -> Hermes blocked, DNS settings save failed"
+                              : "FSD delivered -> Hermes control disabled");
 }
 #endif
 
@@ -1258,8 +1286,12 @@ static void setupWebServer() {
         // on S3, geometric growth on ESP32) to eliminate AsyncResponseStream's
         // O(N^2) byte-by-byte cbuf ringbuffer reallocations and 3x heap spikes.
         const size_t blockedCap = gDnsFilter.blockedDomainCount();
-        const size_t estCap = 1536u + strlen(gDnsFilterCfg.allowlist) +
-                              strlen(gDnsFilterCfg.blocklist) + blockedCap * 96u + 256u
+        size_t dnsRulesLength;
+        {
+            const std::lock_guard<std::mutex> lock(gDnsConfigMutex);
+            dnsRulesLength = strlen(gDnsFilterCfg.allowlist) + strlen(gDnsFilterCfg.blocklist);
+        }
+        const size_t estCap = 1536u + dnsRulesLength + blockedCap * 96u + 256u
 #ifdef CLIENT_CONFIG_HTTPS_ENABLED
                               + 2560u
 #endif
@@ -1325,24 +1357,27 @@ static void setupWebServer() {
         if (std::isfinite(gThermalStatus.averageC)) resp->print(gThermalStatus.averageC, 1); else resp->print("null");
         resp->print(",\"thermalStatus\":\""); writeJsonEscaped(*resp, thermalStatusText()); resp->print("\"");
         resp->print(",\"thermalProtect\":"); resp->print(thermalProtectActive() ? "true" : "false");
-        const uint8_t ipMode = dnsIpPolicyGetMode();
-        const uint32_t blockReasons = dnsApInternetBlockReasons();
-        const bool dnsDisabled = (blockReasons & kApInternetDnsFilterDisabled) != 0;
-        resp->print(",\"dnsEnable\":"); resp->print(dnsDisabled ? "false" : "true");
-        resp->print(",\"apInternetBlockReasons\":[");
-        if (dnsDisabled) resp->print("\"dns_filter_disabled\"");
-        if (blockReasons & kApInternetDnsAllowlistEmpty) {
-            if (dnsDisabled) resp->print(',');
-            resp->print("\"dns_allowlist_empty\"");
+        {
+            const std::lock_guard<std::mutex> lock(gDnsConfigMutex);
+            const uint32_t blockReasons = dnsApInternetBlockReasons();
+            const bool dnsDisabled = (blockReasons & kApInternetDnsFilterDisabled) != 0;
+            resp->print(",\"dnsEnable\":"); resp->print(dnsDisabled ? "false" : "true");
+            resp->print(",\"apInternetBlockReasons\":[");
+            if (dnsDisabled) resp->print("\"dns_filter_disabled\"");
+            if (blockReasons & kApInternetDnsAllowlistEmpty) {
+                if (dnsDisabled) resp->print(',');
+                resp->print("\"dns_allowlist_empty\"");
+            }
+            resp->print(']');
+            resp->print(",\"dnsAllowCount\":"); resp->print(static_cast<unsigned>(wifiBridgeDnsRuleCount(gDnsFilterCfg.allowlist)));
+            resp->print(",\"dnsBlockCount\":"); resp->print(static_cast<unsigned>(wifiBridgeDnsRuleCount(gDnsFilterCfg.blocklist)));
+            resp->print(",\"dnsAllow\":\""); writeJsonEscaped(*resp, gDnsFilterCfg.allowlist); resp->print("\"");
+            resp->print(",\"dnsBlock\":\""); writeJsonEscaped(*resp, gDnsFilterCfg.blocklist); resp->print("\"");
         }
-        resp->print(']');
+        const uint8_t ipMode = dnsIpPolicyGetMode();
         resp->print(",\"ipBlockerEnabled\":"); resp->print(ipMode != 0 ? "true" : "false");
         resp->print(",\"ipPolicyMode\":"); resp->print(static_cast<unsigned>(ipMode));
         resp->print(",\"ipAllowedCount\":"); resp->print(static_cast<unsigned>(dnsIpPolicyGetAllowedCount()));
-        resp->print(",\"dnsAllowCount\":"); resp->print(static_cast<unsigned>(wifiBridgeDnsRuleCount(gDnsFilterCfg.allowlist)));
-        resp->print(",\"dnsBlockCount\":"); resp->print(static_cast<unsigned>(wifiBridgeDnsRuleCount(gDnsFilterCfg.blocklist)));
-        resp->print(",\"dnsAllow\":\""); writeJsonEscaped(*resp, gDnsFilterCfg.allowlist); resp->print("\"");
-        resp->print(",\"dnsBlock\":\""); writeJsonEscaped(*resp, gDnsFilterCfg.blocklist); resp->print("\"");
         const DnsTempAllowStatus tempAllow = dnsGetTempAllowStatus();
         resp->print(",\"tempAllow\":{\"domain\":\"api-prd.vn.cloud.tesla.cn\",\"active\":");
         resp->print(tempAllow.active ? "true" : "false");
@@ -1442,28 +1477,30 @@ static void setupWebServer() {
         if (blockParam) {
             blockInput = blockParam->value();
             blockInput.trim();
-            if (blockInput.length() >= sizeof(gDnsFilterCfg.blocklist)) {
+            if (blockInput.length() >= sizeof(gDnsFilterCfg.blocklist) ||
+                (blockInput.length() >= kDnsRuleBufSize && !dnsHasHermesRule(blockInput.c_str()))) {
                 req->send(413, "text/plain", "dnsBlock too long"); return;
             }
             blockRules = blockInput.c_str();
         }
 
-        bool changed = false, wifiChanged = false;
+        bool changed = false, wifiChanged = false, dnsSaved = true;
         if (req->hasParam("upstreamEnable")) {
             wifiBridgeSetEnabled(req->getParam("upstreamEnable")->value().toInt() != 0);
             changed = true; wifiChanged = true;
         }
         const auto* enableParam = req->getParam("dnsEnable");
         const bool hasDnsEnable = resetParam || enableParam;
-        if (hasDnsEnable || allowParam || blockParam) {
+        if (hasDnsEnable || allowRules || blockRules) {
             const bool nextEnabled = resetParam || (enableParam && enableParam->value().toInt() != 0);
+            const std::lock_guard<std::mutex> lock(gDnsConfigMutex);
 #ifdef WIFI_BRIDGE_STRICT_ALLOWLIST
             dnsStrictUpdateRules(gDnsFilterCfg, hasDnsEnable ? nextEnabled : gDnsFilterCfg.enabled,
                                  allowRules, blockRules);
 #else
             dnsFilterUpdateConfig(gDnsFilterCfg, hasDnsEnable, nextEnabled, allowRules, blockRules);
 #endif
-            changed = true;
+            dnsSaved = wifiBridgeSaveDnsConfig();
         }
         if (req->hasParam("ipPolicyMode")) {
             const int m = req->getParam("ipPolicyMode")->value().toInt();
@@ -1477,7 +1514,7 @@ static void setupWebServer() {
         }
         if (changed) wifiBridgeSaveConfig();
         if (wifiChanged) wifiBridgeRequestApply();
-        req->send(200, "text/plain", "OK");
+        req->send(dnsSaved ? 200 : 500, "text/plain", dnsSaved ? "OK" : "DNS settings save failed");
     });
 
     // Runtime-only temporary allow for the music-login flow. seconds=0 cancels
@@ -1627,6 +1664,12 @@ static void setupWebServer() {
     // ── FSD payload mock (TeslaDG fsd_mock.py parity) ─────────────────────────
     server.on("/api/fsd-mock/set", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
+        if (const auto* autoHermesOff = req->getParam("autoHermesOffOnHit")) {
+            if (!fsd_mock::setAutoHermesOffOnHit(autoHermesOff->value().toInt() != 0)) {
+                req->send(500, "application/json", "{\"error\":\"settings_save_failed\"}");
+                return;
+            }
+        }
         if (req->hasParam("autoOff") || req->hasParam("autoOffOnHit")) {
             const String raw = req->hasParam("autoOff")
                 ? req->getParam("autoOff")->value()
@@ -1668,11 +1711,13 @@ static void setupWebServer() {
         char md5[33] = {};
         size_t fields = 0;
         const size_t bytes = fsd_mock::copyPayload(nullptr, 0, md5, &fields);
-        char body[192];
+        char body[224];
         snprintf(body, sizeof(body),
-                 "{\"ok\":true,\"enabled\":%s,\"autoOffOnHit\":%s,\"bytes\":%u,\"fields\":%u,\"md5\":\"%s\"}",
+                 "{\"ok\":true,\"enabled\":%s,\"autoOffOnHit\":%s,\"autoHermesOffOnHit\":%s,"
+                 "\"bytes\":%u,\"fields\":%u,\"md5\":\"%s\"}",
                  fsd_mock::enabled() ? "true" : "false",
                  fsd_mock::autoOffOnHit() ? "true" : "false",
+                 fsd_mock::autoHermesOffOnHit() ? "true" : "false",
                  static_cast<unsigned>(bytes), static_cast<unsigned>(fields), md5);
         req->send(200, "application/json", body);
     });
@@ -1937,6 +1982,7 @@ void loop() {
     serviceSysStats();
 #ifdef CLIENT_CONFIG_HTTPS_ENABLED
     client_config::serviceSerial();
+    serviceAutoHermesOff();
     client_config::serviceListeners();
 #endif
 

@@ -885,13 +885,16 @@ def check_tls_policy() -> None:
     assert "kMaxFsdRequestBodyBytes = 65536" in mock
     assert "uint8_t enabled = 0;" in mock
     assert "uint8_t autoOffOnHit = 0;" in mock
-    assert "client_config::scheduleAutoOff();" in mock
+    assert "if (autoOff) client_config::scheduleAutoOff();" in mock
+    assert "bool autoHermesOffOnHit = false;" in mock
+    assert "if (gState.autoHermesOffOnHit) gAutoHermesOffRequested.store(true);" in mock
     assert "mbedtls_ssl_get_version" in mock
 
     # UI must expose autoOff toggle and distinguish active vs enabled.
     for ui_path in ("include/web_ui_manage.h", "include/web_ui_fsd.h"):
         ui_text = (ROOT / ui_path).read_text()
-        for needle in ("fsdAutoOff", "autoOffPending", "autoOffRemainingSec", "fsd443", "fsd4567", "lastError"):
+        for needle in ("fsdAutoOff", "fsdAutoHermesOff", "autoHermesOffOnHit", "autoOffPending",
+                       "autoOffRemainingSec", "fsd443", "fsd4567", "lastError"):
             assert needle in ui_text, f"{ui_path}: missing {needle}"
 
     # Safe mode is removed completely: no status flag, no badge, no boot skip.
@@ -906,7 +909,7 @@ def check_tls_policy() -> None:
     # Parity checks for all local/error/passthrough HTTP returns and PSRAM/self-test contracts.
     for needle in (
         'httpd_resp_send(request, nullptr, static_cast<ssize_t>(bytes))',
-        'const bool triggerAutoOff = autoOff && request->method != HTTP_HEAD;',
+        'if (result == ESP_OK && request->method != HTTP_HEAD) {',
         r'413, "{\"error\":\"request_too_large\"}"',
         r'400, "{\"error\":\"request_read_failed\"}"',
         r'500, "{\"error\":\"no_memory\"}"',

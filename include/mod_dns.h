@@ -110,11 +110,13 @@ bool dnsFsdRedirectMatchesHost(const char* hosts, const char* domain);
 // silently drops oversize writes. 3072 leaves headroom for ~30 extra entries
 // past the default preset while still staying well within NVS blob limits.
 static constexpr size_t kDnsRuleBufSize = 3072;
+static constexpr char kHermesControlDomain[] = "hermes-prd.vn.cloud.tesla.cn";
 
 struct DNSFilterConfig {
     bool enabled = false;
     char allowlist[kDnsRuleBufSize] = {};
-    char blocklist[kDnsRuleBufSize] = {};
+    // Keep room to restore the Hermes rule even for a full custom blocklist.
+    char blocklist[kDnsRuleBufSize + sizeof(kHermesControlDomain)] = {};
 };
 
 constexpr uint32_t kApInternetDnsFilterDisabled = 1u << 0;
@@ -504,22 +506,22 @@ portMUX_TYPE gDnsAllowedIpMux = portMUX_INITIALIZER_UNLOCKED;
 CachedIpEntry gAllowedIps[kAllowedIpCapacity];
 size_t gAllowedIpCount = 0;
 
+const char* nextDnsRule(const char*& cursor, const char*& end) {
+    constexpr char separators[] = " \t\r\n\v\f,;";
+    const char* start = cursor + strspn(cursor, separators);
+    cursor = start + strcspn(start, separators);
+    end = cursor;
+    while (end > start && end[-1] == '.') --end;
+    return *start ? start : nullptr;
+}
+
 // Zero-heap single-pass rule suffix matcher (longest matching suffix, 0 = no match).
 size_t longestRuleMatchLenCstr(const char* rules, const char* dom, size_t domLen) {
     if (rules == nullptr || dom == nullptr || domLen == 0) return 0;
     size_t best = 0;
     const char* cursor = rules;
-    while (*cursor) {
-        while (*cursor && (isspace(static_cast<unsigned char>(*cursor)) || *cursor == ',' || *cursor == ';')) {
-            ++cursor;
-        }
-        if (!*cursor) break;
-        const char* start = cursor;
-        while (*cursor && !(isspace(static_cast<unsigned char>(*cursor)) || *cursor == ',' || *cursor == ';')) {
-            ++cursor;
-        }
-        const char* end = cursor;
-        while (end > start && end[-1] == '.') --end;
+    const char* end;
+    while (const char* start = nextDnsRule(cursor, end)) {
         if (end <= start) continue;
 
         const bool wildcard = (end - start >= 2 && start[0] == '*' && start[1] == '.');
@@ -538,6 +540,29 @@ size_t longestRuleMatchLenCstr(const char* rules, const char* dom, size_t domLen
         if (matched) best = suffixLen;
     }
     return best;
+}
+
+bool dnsHasHermesRule(const char* rules) {
+    constexpr size_t domainLen = sizeof(kHermesControlDomain) - 1;
+    return longestRuleMatchLenCstr(rules, kHermesControlDomain, domainLen) == domainLen;
+}
+
+void dnsRemoveHermesRules(char* rules) {
+    constexpr size_t domainLen = sizeof(kHermesControlDomain) - 1;
+    char* write = rules;
+    const char* cursor = rules;
+    const char* segment = cursor;
+    const char* end;
+    while (const char* start = nextDnsRule(cursor, end)) {
+        if (static_cast<size_t>(end - start) != domainLen ||
+            strncasecmp(start, kHermesControlDomain, domainLen) != 0) {
+            const size_t length = cursor - segment;
+            memmove(write, segment, length);
+            write += length;
+        }
+        segment = cursor;
+    }
+    *write = '\0';
 }
 
 bool isRuleOverriddenByAllowlist(const char* allowlistRules, const char* blocklistRules,
@@ -1988,6 +2013,36 @@ void dnsPublishApInternetPolicy(const DNSFilterConfig& cfg) {
     const uint32_t reasons = (cfg.enabled ? 0u : kApInternetDnsFilterDisabled) |
                              (hasRules(cfg.allowlist) ? 0u : kApInternetDnsAllowlistEmpty);
     gApInternetBlockReasons.store(reasons, std::memory_order_release);
+}
+
+bool dnsBlockHermesControl(DNSFilterConfig& cfg) {
+#ifdef WIFI_BRIDGE_STRICT_ALLOWLIST
+    auto& mux = gDnsAllowMux;
+#else
+    auto& mux = gDnsFilterCfgMux;
+#endif
+    portENTER_CRITICAL(&mux);
+    const bool removeAllow = dnsHasHermesRule(cfg.allowlist);
+    const bool addBlock = !dnsHasHermesRule(cfg.blocklist);
+    const bool changed = removeAllow || addBlock;
+    if (changed) {
+        if (removeAllow) dnsRemoveHermesRules(cfg.allowlist);
+        if (addBlock) {
+            char* end = cfg.blocklist + strlen(cfg.blocklist);
+            if (end != cfg.blocklist) *end++ = ' ';
+            memcpy(end, kHermesControlDomain, sizeof(kHermesControlDomain));
+        }
+#ifdef WIFI_BRIDGE_STRICT_ALLOWLIST
+        clearAllowedAddressesLocked();
+#else
+        gDnsFilterCfgGen = gDnsFilterCfgGen + 1;
+#endif
+        dnsCacheClear();
+        dnsAllowedIpClearInternal();
+        dnsPublishApInternetPolicy(cfg);
+    }
+    portEXIT_CRITICAL(&mux);
+    return changed;
 }
 
 #ifdef WIFI_BRIDGE_STRICT_ALLOWLIST

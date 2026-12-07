@@ -127,6 +127,8 @@ esp_err_t forwardPassthrough(struct httpd_req* request);
 
 bool enabled();
 bool autoOffOnHit();
+bool autoHermesOffOnHit();
+bool takeAutoHermesOffRequest();
 Mode mode();
 const char* modeName();
 const char* host();
@@ -138,6 +140,7 @@ size_t copyPayload(char* output, size_t capacity,
 
 bool setEnabled(bool value);
 bool setAutoOffOnHit(bool value);
+bool setAutoHermesOffOnHit(bool value);
 bool setMode(const char* value);
 bool setHost(const char* value);
 bool setPayload(const char* json, size_t length, char* error, size_t errorSize,

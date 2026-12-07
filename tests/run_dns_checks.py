@@ -57,9 +57,13 @@ struct String : std::string {
         std::memcpy(dest, c_str(), n); dest[n] = '\0';
     }
 };
+''' + "\n".join(line for line in SOURCE.splitlines() if line.startswith((
+    "static constexpr size_t kDnsRuleBufSize", "static constexpr char kHermesControlDomain",
+))) + r'''
 struct DNSFilterConfig {
     bool enabled = false;
-    char allowlist[3072] = {}, blocklist[3072] = {};
+    char allowlist[kDnsRuleBufSize] = {};
+    char blocklist[kDnsRuleBufSize + sizeof(kHermesControlDomain)] = {};
     DNSFilterConfig() = default;
     DNSFilterConfig(bool enabled, const char* allow, const char* block) : enabled(enabled) {
         if (allow) std::snprintf(allowlist, sizeof(allowlist), "%s", allow);
@@ -149,8 +153,8 @@ constexpr uint32_t kDnsCacheMaxTtlSeconds = 300;
 struct DnsCacheEntry { char domain[96] = {}; uint32_t ipv4Nbo = 0; uint32_t expiresAtSec = 0; uint32_t lastUsedSec = 0; };
 DnsCacheEntry gDnsCache[kDnsCacheCapacity];
 #ifndef portENTER_CRITICAL
-#define portENTER_CRITICAL(mux) do {} while (0)
-#define portEXIT_CRITICAL(mux) do {} while (0)
+#define portENTER_CRITICAL(mux) static_cast<void>(mux)
+#define portEXIT_CRITICAL(mux) static_cast<void>(mux)
 #endif
 #ifndef strlcpy
 #define strlcpy(dest, src, size) std::snprintf(dest, size, "%s", src)
@@ -351,6 +355,26 @@ int main() {
     assert(dns.forwardedQueries == priorForwardedQueries && WiFi.queries.empty());
     updateRules(true, true, "example.com");
     assert(dnsApInternetBlockReasons() == 0);
+
+    DNSFilterConfig hermes{true,
+        "HERMES-PRD.vn.cloud.tesla.cn., qq.com;hermes-prd.vn.cloud.tesla.cn\n tesla.cn",
+        "blocked.example"};
+    assert(dns.isAllowedDomain(hermes, kHermesControlDomain));
+    assert(dnsBlockHermesControl(hermes));
+    assert(!dnsHasHermesRule(hermes.allowlist));
+    assert(dnsHasHermesRule(hermes.blocklist));
+    assert(!dns.isAllowedDomain(hermes, kHermesControlDomain));
+    assert(dns.isAllowedDomain(hermes, "qq.com"));
+    assert(dns.isAllowedDomain(hermes, "example.tesla.cn"));
+    assert(!dnsBlockHermesControl(hermes));
+
+    const std::string fullBlocklist(kDnsRuleBufSize - 1, 'x');
+    hermes = DNSFilterConfig{true, kHermesControlDomain, fullBlocklist.c_str()};
+    assert(dnsBlockHermesControl(hermes));
+    assert(!hermes.allowlist[0]);
+    assert(hermes.blocklist == fullBlocklist + " " + kHermesControlDomain);
+    assert(dnsApInternetBlockReasons() == kApInternetDnsAllowlistEmpty);
+    dnsPublishApInternetPolicy(rules);
 
 #ifdef WIFI_BRIDGE_STRICT_ALLOWLIST
     constexpr uint32_t approved = 0xcb00712a;
@@ -575,7 +599,8 @@ def main():
     signatures = [
         "uint16_t readU16(", "void writeU16(",
         "void dnsCacheClear(", "bool dnsCacheLookup(", "void dnsCacheStore(",
-        "size_t longestRuleMatchLenCstr(", "bool isRuleOverriddenByAllowlist(",
+        "const char* nextDnsRule(", "size_t longestRuleMatchLenCstr(", "bool isRuleOverriddenByAllowlist(",
+        "bool dnsHasHermesRule(", "void dnsRemoveHermesRules(",
         "void dnsAllowedIpClearInternal(", "void dnsAllowedIpRemember(",
         "bool containsAndTouchAllowedIpLocked(",
         "bool parseDomainNameToBuf(", "void clampEdnsUdpPayload(",
@@ -620,7 +645,8 @@ def main():
         for strict in (False, True):
             flags = ["-DWIFI_BRIDGE_STRICT_ALLOWLIST"] if strict else []
             source.write_text(PREAMBLE + policy_state + (STRICT_PREAMBLE if strict else "\n") + base_functions +
-                              (strict_functions if strict else runtime_update) + process_request + TESTS)
+                              (strict_functions if strict else runtime_update) + "\n" +
+                              function("bool dnsBlockHermesControl(") + process_request + TESTS)
             subprocess.run([cxx, "-std=gnu++26", "-Wall", "-Wextra", "-Werror",
                             *san, *flags, str(source),
                             "-o", str(binary)], check=True)
