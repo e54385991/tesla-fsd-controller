@@ -84,20 +84,32 @@ void dnsSetFsdRedirect(bool enabled, const char* hosts, const IPAddress& answer)
 void dnsGetFsdRedirectStats(uint32_t* total, char* lastDomain, size_t capacity);
 
 // Runtime-only temporary allow override for one exact host (used by the
-// management page for an api-prd music login window). The override bypasses
-// allow/block rules until the deadline, then the normal blocklist applies
-// again immediately. It is never written to NVS and the FSD DNS hijack still
-// takes precedence while it is active.
+// management page for an api-prd music login window or an unlimited OTA
+// update check). The override bypasses allow/block rules until the deadline
+// (or until cleared when unlimited), then the normal blocklist applies again
+// immediately. It is never written to NVS and the FSD DNS hijack still takes
+// precedence while it is active.
 struct DnsTempAllowStatus {
     bool active = false;
+    bool unlimited = false;
     uint32_t remainingMs = 0;
     uint32_t totalMs = 0;
 };
 bool dnsSetTempAllow(const char* domain, uint32_t durationSeconds);
+bool dnsSetTempAllowUnlimited(const char* domain);
 void dnsClearTempAllow();
 void dnsTempAllowService();
 bool dnsTempAllowMatches(const char* domain);
 DnsTempAllowStatus dnsGetTempAllowStatus();
+
+// Runtime-only allowlist override for the three vehicle-files domains
+// (vehicle-files.prd.cnn1.vn.cloud.tesla.cn,
+// vehicle-files.prd.cn1.vn.cloud.tesla.cn, vehicle-files.tesla.cn).
+// Never written to NVS; cleared on reboot or when disabled from the UI.
+bool dnsIsVehicleFilesDomain(const char* domain);
+void dnsSetVehicleFilesAllow(bool enabled);
+bool dnsGetVehicleFilesAllow();
+bool dnsVehicleFilesAllowMatches(const char* domain);
 
 // Hijack matcher shared by the DNS sink and the reverse proxy. Explicit host
 // rules are space/comma/semicolon separated; in addition, TeslaDG
@@ -384,14 +396,89 @@ IPAddress gFsdRedirectAnswer;
 uint32_t gFsdRedirectTotal = 0;
 char gFsdRedirectLast[128] = {};
 
-// Temporary allow override for the music-login flow. Runtime-only: the
-// deadline is compared against millis(), so expiry immediately restores the
-// normal allow/block decision even before the service loop observes it.
+// Temporary allow override for the music-login window and unlimited OTA update
+// checks, plus the independent runtime allow for vehicle-files domains.
+// Runtime-only: timed deadlines are compared against millis(), so expiry
+// immediately restores the normal allow/block decision even before the service
+// loop observes it; unlimited and vehicle-files stay active until cleared or
+// rebooted.
+constexpr size_t kDnsTempAllowIpCapacity = 8;
+constexpr const char* kVehicleFilesDomains[] = {
+    "vehicle-files.prd.cnn1.vn.cloud.tesla.cn",
+    "vehicle-files.prd.cn1.vn.cloud.tesla.cn",
+    "vehicle-files.tesla.cn",
+};
 portMUX_TYPE gDnsTempAllowMux = portMUX_INITIALIZER_UNLOCKED;
 char gDnsTempAllowDomain[128] = {};
 uint32_t gDnsTempAllowUntilMs = 0;
 uint32_t gDnsTempAllowDurationMs = 0;
 bool gDnsTempAllowActive = false;
+bool gDnsTempAllowUnlimited = false;
+uint32_t gDnsTempAllowIps[kDnsTempAllowIpCapacity] = {};
+size_t gDnsTempAllowIpCount = 0;
+bool gDnsVehicleFilesAllowActive = false;
+uint32_t gDnsVehicleFilesAllowIps[kDnsTempAllowIpCapacity] = {};
+size_t gDnsVehicleFilesAllowIpCount = 0;
+
+void rememberRuntimeAllowIpLocked(uint32_t* table, size_t& count, uint32_t ipHostOrder) {
+    for (size_t i = 0; i < count; ++i) {
+        if (table[i] == ipHostOrder) return;
+    }
+    if (count < kDnsTempAllowIpCapacity) {
+        table[count++] = ipHostOrder;
+    } else {
+        for (size_t i = 1; i < kDnsTempAllowIpCapacity; ++i) {
+            table[i - 1] = table[i];
+        }
+        table[kDnsTempAllowIpCapacity - 1] = ipHostOrder;
+    }
+}
+
+[[maybe_unused]] void dnsTempAllowRememberIp(uint32_t ipHostOrder) {
+    if (ipHostOrder == 0) return;
+    const uint32_t now = millis();
+    portENTER_CRITICAL(&gDnsTempAllowMux);
+    if (gDnsTempAllowActive &&
+        (gDnsTempAllowUnlimited || static_cast<int32_t>(gDnsTempAllowUntilMs - now) > 0)) {
+        rememberRuntimeAllowIpLocked(gDnsTempAllowIps, gDnsTempAllowIpCount, ipHostOrder);
+    }
+    portEXIT_CRITICAL(&gDnsTempAllowMux);
+}
+
+[[maybe_unused]] void dnsVehicleFilesAllowRememberIp(uint32_t ipHostOrder) {
+    if (ipHostOrder == 0) return;
+    portENTER_CRITICAL(&gDnsTempAllowMux);
+    if (gDnsVehicleFilesAllowActive) {
+        rememberRuntimeAllowIpLocked(gDnsVehicleFilesAllowIps, gDnsVehicleFilesAllowIpCount, ipHostOrder);
+    }
+    portEXIT_CRITICAL(&gDnsTempAllowMux);
+}
+
+[[maybe_unused]] bool dnsTempAllowMatchesIp(uint32_t ipHostOrder) {
+    if (ipHostOrder == 0) return false;
+    const uint32_t now = millis();
+    bool match = false;
+    portENTER_CRITICAL(&gDnsTempAllowMux);
+    if (gDnsTempAllowActive &&
+        (gDnsTempAllowUnlimited || static_cast<int32_t>(gDnsTempAllowUntilMs - now) > 0)) {
+        for (size_t i = 0; i < gDnsTempAllowIpCount; ++i) {
+            if (gDnsTempAllowIps[i] == ipHostOrder) {
+                match = true;
+                break;
+            }
+        }
+    }
+    if (!match && gDnsVehicleFilesAllowActive) {
+        for (size_t i = 0; i < gDnsVehicleFilesAllowIpCount; ++i) {
+            if (gDnsVehicleFilesAllowIps[i] == ipHostOrder) {
+                match = true;
+                break;
+            }
+        }
+    }
+    portEXIT_CRITICAL(&gDnsTempAllowMux);
+    return match;
+}
 
 uint16_t readU16(const uint8_t* ptr) {
     return static_cast<uint16_t>((ptr[0] << 8) | ptr[1]);
@@ -925,26 +1012,11 @@ void resolveAndRememberDomain(const String& domain) {
     // A wildcard is a DNS policy, not a hostname to resolve. Concrete blocked
     // queries are still remembered by dnsIpBlockerRememberDomain().
     if (domain.isEmpty() || isWildcardDomainRule(domain) || dnsApInternetBlockReasons() != 0) return;
-    if (dnsTempAllowMatches(domain.c_str())) return;
+    if (dnsTempAllowMatches(domain.c_str()) || dnsVehicleFilesAllowMatches(domain.c_str())) return;
     IPAddress resolved;
     if (WiFi.hostByName(domain.c_str(), resolved) == 1) {
         rememberResolvedIp(domain, ipAddressToHostOrder(resolved));
     }
-}
-
-// Drop the blocklist IP cache when a temporary allow starts or ends. The
-// periodic resolver skips the temporarily allowed host while it is active, so
-// its shared Tesla ELB address is not re-added during the music-login window.
-void clearBlockedIpCacheForTempAllow() {
-    portENTER_CRITICAL(&gDnsIpPolicyMux);
-    clearEntries(gBlockedIps, kBlockedIpCapacity, gBlockedIpCount);
-    clearPendingBlockResolveLocked();
-    gBlocklistFp = RuleFingerprint{};
-    gAllowlistFp = RuleFingerprint{};
-    gLastBlockResolveAtSeconds = 0;
-    gNextBlockResolveRuleIndex = 0;
-    gBlockedTableDirty = false;
-    portEXIT_CRITICAL(&gDnsIpPolicyMux);
 }
 
 void scheduleBlockedIpRefresh() {
@@ -972,7 +1044,7 @@ size_t buildStagingFiltered(const char* allowlistRules, const char* blocklistRul
         String rule;
         if (!getRuleByIndex(blocklistRules, i, rule) || rule.isEmpty() || isWildcardDomainRule(rule)) continue;
         if (isRuleOverriddenByAllowlist(allowlistRules, blocklistRules, rule.c_str(), rule.length())) continue;
-        if (dnsTempAllowMatches(rule.c_str())) continue;
+        if (dnsTempAllowMatches(rule.c_str()) || dnsVehicleFilesAllowMatches(rule.c_str())) continue;
         IPAddress resolved;
         if (WiFi.hostByName(rule.c_str(), resolved) != 1) continue;
         uint32_t ipHostOrder = ipAddressToHostOrder(resolved);
@@ -1077,11 +1149,10 @@ void dnsGetFsdRedirectStats(uint32_t* total, char* lastDomain, size_t capacity) 
     portEXIT_CRITICAL(&gFsdRedirectMux);
 }
 
-// ── Runtime temporary allow (api-prd music login) ────────────────────────────
-bool dnsSetTempAllow(const char* domain, uint32_t durationSeconds) {
-    if (domain == nullptr || domain[0] == '\0' || durationSeconds == 0 || durationSeconds > 300) {
-        return false;
-    }
+// ── Runtime temporary allow (api-prd music login / unlimited OTA check) ──────
+static bool dnsSetTempAllowInternal(const char* domain, uint32_t durationSeconds, bool unlimited) {
+    if (domain == nullptr || domain[0] == '\0') return false;
+    if (!unlimited && (durationSeconds == 0 || durationSeconds > 300)) return false;
 
     char normalized[sizeof(gDnsTempAllowDomain)] = {};
     size_t length = 0;
@@ -1101,20 +1172,29 @@ bool dnsSetTempAllow(const char* domain, uint32_t durationSeconds) {
     if (length == 0) return false;
 
     const uint32_t now = millis();
-    const uint32_t durationMs = durationSeconds * 1000u;
+    const uint32_t durationMs = unlimited ? 0u : (durationSeconds * 1000u);
     portENTER_CRITICAL(&gDnsTempAllowMux);
     strlcpy(gDnsTempAllowDomain, normalized, sizeof(gDnsTempAllowDomain));
-    gDnsTempAllowUntilMs = now + durationMs;
+    gDnsTempAllowUntilMs = unlimited ? 0u : (now + durationMs);
     gDnsTempAllowDurationMs = durationMs;
+    gDnsTempAllowUnlimited = unlimited;
+    gDnsTempAllowIpCount = 0;
     gDnsTempAllowActive = true;
     portEXIT_CRITICAL(&gDnsTempAllowMux);
 
     // Drop any older A record so the next query reflects the temporary rule.
     dnsCacheClear();
-    // IP-blocklist mode may already have cached the shared Tesla ELB address;
-    // clear it so the temporary DNS allow is not defeated at the lwIP layer.
-    clearBlockedIpCacheForTempAllow();
+    // Keep unrelated IP blocks intact. Only A records learned for this
+    // override qualify for the forwarding exception.
     return true;
+}
+
+bool dnsSetTempAllow(const char* domain, uint32_t durationSeconds) {
+    return dnsSetTempAllowInternal(domain, durationSeconds, false);
+}
+
+bool dnsSetTempAllowUnlimited(const char* domain) {
+    return dnsSetTempAllowInternal(domain, 0, true);
 }
 
 void dnsClearTempAllow() {
@@ -1122,8 +1202,10 @@ void dnsClearTempAllow() {
     portENTER_CRITICAL(&gDnsTempAllowMux);
     wasActive = gDnsTempAllowActive;
     gDnsTempAllowActive = false;
+    gDnsTempAllowUnlimited = false;
     gDnsTempAllowUntilMs = 0;
     gDnsTempAllowDurationMs = 0;
+    gDnsTempAllowIpCount = 0;
     portEXIT_CRITICAL(&gDnsTempAllowMux);
     if (wasActive) {
         dnsCacheClear();
@@ -1139,11 +1221,13 @@ void dnsTempAllowService() {
     bool expired = false;
     const uint32_t now = millis();
     portENTER_CRITICAL(&gDnsTempAllowMux);
-    if (gDnsTempAllowActive &&
+    if (gDnsTempAllowActive && !gDnsTempAllowUnlimited &&
         static_cast<int32_t>(gDnsTempAllowUntilMs - now) <= 0) {
         gDnsTempAllowActive = false;
+        gDnsTempAllowUnlimited = false;
         gDnsTempAllowUntilMs = 0;
         gDnsTempAllowDurationMs = 0;
+        gDnsTempAllowIpCount = 0;
         expired = true;
     }
     portEXIT_CRITICAL(&gDnsTempAllowMux);
@@ -1165,7 +1249,7 @@ bool dnsTempAllowMatches(const char* domain) {
     bool match = false;
     portENTER_CRITICAL(&gDnsTempAllowMux);
     if (gDnsTempAllowActive &&
-        static_cast<int32_t>(gDnsTempAllowUntilMs - now) > 0 &&
+        (gDnsTempAllowUnlimited || static_cast<int32_t>(gDnsTempAllowUntilMs - now) > 0) &&
         strcasecmp(gDnsTempAllowDomain, domain) == 0) {
         match = true;
     }
@@ -1178,15 +1262,66 @@ DnsTempAllowStatus dnsGetTempAllowStatus() {
     const uint32_t now = millis();
     portENTER_CRITICAL(&gDnsTempAllowMux);
     if (gDnsTempAllowActive) {
-        const int32_t remaining = static_cast<int32_t>(gDnsTempAllowUntilMs - now);
-        if (remaining > 0) {
+        if (gDnsTempAllowUnlimited) {
             status.active = true;
-            status.remainingMs = static_cast<uint32_t>(remaining);
-            status.totalMs = gDnsTempAllowDurationMs;
+            status.unlimited = true;
+        } else {
+            const int32_t remaining = static_cast<int32_t>(gDnsTempAllowUntilMs - now);
+            if (remaining > 0) {
+                status.active = true;
+                status.remainingMs = static_cast<uint32_t>(remaining);
+                status.totalMs = gDnsTempAllowDurationMs;
+            }
         }
     }
     portEXIT_CRITICAL(&gDnsTempAllowMux);
     return status;
+}
+
+bool dnsIsVehicleFilesDomain(const char* domain) {
+    if (domain == nullptr || domain[0] == '\0') return false;
+    size_t len = strlen(domain);
+    while (len > 0 && domain[len - 1] == '.') --len;
+    if (len == 0) return false;
+    for (const char* candidate : kVehicleFilesDomains) {
+        if (strlen(candidate) == len && strncasecmp(domain, candidate, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void dnsSetVehicleFilesAllow(bool enabled) {
+    bool changed = false;
+    portENTER_CRITICAL(&gDnsTempAllowMux);
+    changed = (gDnsVehicleFilesAllowActive != enabled);
+    gDnsVehicleFilesAllowActive = enabled;
+    if (changed) {
+        gDnsVehicleFilesAllowIpCount = 0;
+    }
+    portEXIT_CRITICAL(&gDnsTempAllowMux);
+    if (!changed) return;
+
+    dnsCacheClear();
+    if (!enabled) {
+        dnsAllowedIpClearInternal();
+#ifdef WIFI_BRIDGE_STRICT_ALLOWLIST
+        dnsStrictClearAddresses();
+#endif
+        scheduleBlockedIpRefresh();
+    }
+}
+
+bool dnsGetVehicleFilesAllow() {
+    portENTER_CRITICAL(&gDnsTempAllowMux);
+    const bool active = gDnsVehicleFilesAllowActive;
+    portEXIT_CRITICAL(&gDnsTempAllowMux);
+    return active;
+}
+
+bool dnsVehicleFilesAllowMatches(const char* domain) {
+    if (!dnsIsVehicleFilesDomain(domain)) return false;
+    return dnsGetVehicleFilesAllow();
 }
 
 // ── DNSWhitelistServer member definitions ────────────────────────────────────
@@ -1613,6 +1748,8 @@ void DNSWhitelistServer::cacheAllowedAddressesFromResponse(const char* domain, c
     }
 
     const uint32_t nowSec = millis() / 1000;
+    const bool tempAllowed = dnsTempAllowMatches(domain);
+    const bool vehicleFilesAllowed = dnsVehicleFilesAllowMatches(domain);
     uint32_t minTtl = kDnsCacheMaxTtlSeconds;
     uint32_t cachedIpNbo = 0;
     for (uint16_t i = 0; i < anCount; ++i) {
@@ -1640,6 +1777,8 @@ void DNSWhitelistServer::cacheAllowedAddressesFromResponse(const char* domain, c
                  static_cast<uint32_t>(response[offset + 3]);
             // Record ALL A-record IPs (multi-IP CDNs) into the L3 strict allow table.
             dnsAllowedIpRemember(ipHost, nowSec);
+            if (tempAllowed) dnsTempAllowRememberIp(ipHost);
+            if (vehicleFilesAllowed) dnsVehicleFilesAllowRememberIp(ipHost);
         }
         offset += rdLength;
     }
@@ -1715,11 +1854,12 @@ void DNSWhitelistServer::sendNoAnswerResponse(const uint8_t* query, size_t quest
 
 void DNSWhitelistServer::sendBlockedResponse(const uint8_t* query, size_t questionEnd, uint16_t requestFlags, uint16_t qType, const char* domain) {
     if (qType == kDnsTypeA) {
-        // Keep the blocked api-prd answer from being cached for a long time:
-        // the user may start a short temporary allow right after a failed
-        // music login, and a 60 s negative cache would defeat the window.
+        // Keep blocked api-prd and vehicle-files answers from being cached for
+        // a long time: the user may enable a runtime allow right after a failed
+        // request, and a 60 s negative cache would delay recovery.
         const uint32_t ttl = (domain != nullptr &&
-                              strcasecmp(domain, "api-prd.vn.cloud.tesla.cn") == 0)
+                              (strcasecmp(domain, "api-prd.vn.cloud.tesla.cn") == 0 ||
+                               dnsIsVehicleFilesDomain(domain)))
             ? 1u : kDnsTtlSeconds;
         sendIPv4Answer(query, questionEnd, requestFlags, IPAddress(0, 0, 0, 0), ttl);
         return;
@@ -1854,15 +1994,35 @@ bool DNSWhitelistServer::processNextRequest(const DNSFilterConfig& cfg, bool ups
     };
     if (refuseIfBlocked()) return true;
 
-    // The temporary music-login window only exists while the FSD hijack is off;
-    // when the hijack is active it returns above and keeps priority.
+    // The temporary allow window (timed music login or unlimited OTA check)
+    // only exists while the FSD hijack is off; when the hijack is active it
+    // returns above and keeps priority. Vehicle-files runtime allow is
+    // independent and clamps TTL to 5 s so manual Block Now takes effect fast.
     const bool tempAllowed = dnsTempAllowMatches(domainBuf);
-    uint32_t tempAllowTtl = kDnsTtlSeconds;
+    const bool vehicleFilesAllowed = dnsVehicleFilesAllowMatches(domainBuf);
+    const bool runtimeAllowed = tempAllowed || vehicleFilesAllowed;
+    // An upstream lookup can outlive a timer or a manual cancellation.
+    // Discard late replies before they can repopulate the allowed IP table.
+    const auto refuseIfRevoked = [&]() {
+        if ((tempAllowed && !dnsTempAllowMatches(domainBuf)) ||
+            (vehicleFilesAllowed && !dnsVehicleFilesAllowMatches(domainBuf))) {
+            sendErrorResponse(query, questionEnd, requestFlags, 5);
+            return true;
+        }
+        return false;
+    };
+    uint32_t runtimeAllowTtl = kDnsTtlSeconds;
     if (tempAllowed) {
         const DnsTempAllowStatus tempStatus = dnsGetTempAllowStatus();
-        tempAllowTtl = tempStatus.active ? (tempStatus.remainingMs + 999u) / 1000u : 0u;
-        if (tempAllowTtl == 0) tempAllowTtl = 1;
-        if (tempAllowTtl > 5u) tempAllowTtl = 5u;
+        if (tempStatus.unlimited) {
+            runtimeAllowTtl = 5u;
+        } else {
+            runtimeAllowTtl = tempStatus.active ? (tempStatus.remainingMs + 999u) / 1000u : 0u;
+            if (runtimeAllowTtl == 0) runtimeAllowTtl = 1;
+            if (runtimeAllowTtl > 5u) runtimeAllowTtl = 5u;
+        }
+    } else if (vehicleFilesAllowed) {
+        runtimeAllowTtl = 5u;
     }
 
 #ifdef WIFI_BRIDGE_STRICT_ALLOWLIST
@@ -1922,7 +2082,7 @@ bool DNSWhitelistServer::processNextRequest(const DNSFilterConfig& cfg, bool ups
         portEXIT_CRITICAL(&gDnsFilterCfgMux);
     }
 #endif
-    if (tempAllowed) allowed = true;
+    if (runtimeAllowed) allowed = true;
     if (!allowed) {
         logBlockedRequest(domainBuf);
 #ifndef WIFI_BRIDGE_STRICT_ALLOWLIST
@@ -1950,10 +2110,15 @@ bool DNSWhitelistServer::processNextRequest(const DNSFilterConfig& cfg, bool ups
         uint32_t remainingTtl = kDnsTtlSeconds;
         const uint32_t nowSec = millis() / 1000;
         if (dnsCacheLookup(domainBuf, nowSec, cachedIpNbo, remainingTtl)) {
-            if (refuseIfBlocked()) return true;
+            if (refuseIfBlocked() || refuseIfRevoked()) return true;
             ++cacheHits_;
-            if (tempAllowed && remainingTtl > tempAllowTtl) remainingTtl = tempAllowTtl;
-            dnsAllowedIpRemember(ntohl(cachedIpNbo), nowSec);
+            const uint32_t cachedIpHost = ntohl(cachedIpNbo);
+            if (runtimeAllowed) {
+                if (remainingTtl > runtimeAllowTtl) remainingTtl = runtimeAllowTtl;
+                if (tempAllowed) dnsTempAllowRememberIp(cachedIpHost);
+                if (vehicleFilesAllowed) dnsVehicleFilesAllowRememberIp(cachedIpHost);
+            }
+            dnsAllowedIpRemember(cachedIpHost, nowSec);
             sendIPv4Answer(query, questionEnd, requestFlags, IPAddress(cachedIpNbo), remainingTtl);
             return true;
         }
@@ -1965,10 +2130,10 @@ bool DNSWhitelistServer::processNextRequest(const DNSFilterConfig& cfg, bool ups
         size_t upstreamResponseLength = 0;
         const bool forwarded = forwardUpstreamQuery(query, static_cast<size_t>(read), questionEnd,
                                                    upstreamResponse, sizeof(upstreamResponse), upstreamResponseLength);
-        if (refuseIfBlocked()) return true;
+        if (refuseIfBlocked() || refuseIfRevoked()) return true;
         if (forwarded) {
-            if (tempAllowed) {
-                clampAnswerTtls(upstreamResponse, upstreamResponseLength, tempAllowTtl);
+            if (runtimeAllowed) {
+                clampAnswerTtls(upstreamResponse, upstreamResponseLength, runtimeAllowTtl);
             }
             cacheAllowedAddressesFromResponse(domainBuf, upstreamResponse, upstreamResponseLength);
             sendRawReply(upstreamResponse, upstreamResponseLength);
@@ -1988,16 +2153,16 @@ bool DNSWhitelistServer::processNextRequest(const DNSFilterConfig& cfg, bool ups
     }
 
     IPAddress resolved;
-    if (refuseIfBlocked()) return true;
+    if (refuseIfBlocked() || refuseIfRevoked()) return true;
     const bool resolvedUpstream = WiFi.hostByName(domainBuf, resolved) == 1;
-    if (refuseIfBlocked()) return true;
+    if (refuseIfBlocked() || refuseIfRevoked()) return true;
     if (resolvedUpstream) {
         if (WiFi.status() != WL_CONNECTED || !rememberAllowedAddress(ipAddressToHostOrder(resolved), epoch)) {
             sendErrorResponse(query, questionEnd, requestFlags, 2);
             return true;
         }
         sendIPv4Answer(query, questionEnd, requestFlags, resolved,
-                       tempAllowed ? tempAllowTtl : kDnsTtlSeconds);
+                       runtimeAllowed ? runtimeAllowTtl : kDnsTtlSeconds);
     } else {
         sendErrorResponse(query, questionEnd, requestFlags, 3);
     }
@@ -2182,7 +2347,8 @@ extern "C" void dnsIpPolicyService(const char* allowlistRules, const char* block
     char pendingDomain[128] = {};
     if (popPendingBlockResolve(pendingDomain, sizeof(pendingDomain))) {
         if (!isRuleOverriddenByAllowlist(allowlistRules, blocklistRules, pendingDomain, strlen(pendingDomain)) &&
-            !dnsTempAllowMatches(pendingDomain)) {
+            !dnsTempAllowMatches(pendingDomain) &&
+            !dnsVehicleFilesAllowMatches(pendingDomain)) {
             resolveAndRememberDomain(String(pendingDomain));
         }
         return;
@@ -2207,7 +2373,8 @@ extern "C" void dnsIpPolicyService(const char* allowlistRules, const char* block
                 getRuleByIndex(blocklistRules, gNextBlockResolveRuleIndex, rule);
             }
             if (!isRuleOverriddenByAllowlist(allowlistRules, blocklistRules, rule.c_str(), rule.length()) &&
-                !dnsTempAllowMatches(rule.c_str())) {
+                !dnsTempAllowMatches(rule.c_str()) &&
+                !dnsVehicleFilesAllowMatches(rule.c_str())) {
                 resolveAndRememberDomain(rule);
             }
             gLastBlockResolveAtSeconds = nowSeconds;
@@ -2389,13 +2556,16 @@ extern "C" int dnsHookIp4CanForwardPacket(const void* ipHdr, size_t len, uint32_
     if (gBlockedIpCount == 0) return -1;
 
     portENTER_CRITICAL(&gDnsIpPolicyMux);
-    if (containsFreshIpLocked(gBlockedIps, gBlockedIpCount, destAddrHostOrder, nowSeconds)) {
-        gIpForwardDropCount = gIpForwardDropCount + 1;
-        portEXIT_CRITICAL(&gDnsIpPolicyMux);
-        return 0;  // drop
-    }
+    const bool blocked = containsFreshIpLocked(gBlockedIps, gBlockedIpCount, destAddrHostOrder, nowSeconds);
     portEXIT_CRITICAL(&gDnsIpPolicyMux);
-    return -1;  // fall through to default lwIP forwarding
+    if (!blocked) return -1;
+    // Allow packets to IPs resolved for the active temporary-allow host even
+    // when another blocked hostname shares the same Tesla ELB IP.
+    if (dnsTempAllowMatchesIp(destAddrHostOrder)) return -1;
+    portENTER_CRITICAL(&gDnsIpPolicyMux);
+    gIpForwardDropCount = gIpForwardDropCount + 1;
+    portEXIT_CRITICAL(&gDnsIpPolicyMux);
+    return 0;  // drop
 #endif
 }
 

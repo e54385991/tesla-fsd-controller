@@ -16,9 +16,11 @@ async function loadPage(upstream = {}) {
   const writes = [];
   const fsdWrites = [];
   const tempWrites = [];
+  const vfWrites = [];
   const state = {
     dnsEnable: true, dnsAllow: 'example.com', dnsBlock: 'blocked.example',
-    tempAllow: { active: false, remainingMs: 0, totalMs: 0 },
+    tempAllow: { active: false, unlimited: false, remainingMs: 0, totalMs: 0 },
+    vehicleFilesAllow: false,
     ...upstream,
   };
   let now = 0;
@@ -82,18 +84,32 @@ async function loadPage(upstream = {}) {
         }
         case '/api/wifi-bridge/temp-allow': {
           searchParams.delete('token');
-          const seconds = Number(searchParams.get('seconds'));
-          tempWrites.push(seconds);
-          if (seconds > 0) {
-            state.tempAllow = { active: true, remainingMs: seconds * 1000, totalMs: seconds * 1000 };
+          const raw = searchParams.get('seconds');
+          if (raw === 'unlimited') {
+            tempWrites.push('unlimited');
+            state.tempAllow = { active: true, unlimited: true, remainingMs: 0, totalMs: 0 };
           } else {
-            state.tempAllow = { active: false, remainingMs: 0, totalMs: 0 };
+            const seconds = Number(raw);
+            tempWrites.push(seconds);
+            if (seconds > 0) {
+              state.tempAllow = { active: true, unlimited: false, remainingMs: seconds * 1000, totalMs: seconds * 1000 };
+            } else {
+              state.tempAllow = { active: false, unlimited: false, remainingMs: 0, totalMs: 0 };
+            }
           }
           return response(JSON.stringify({
             ok: true,
             active: state.tempAllow.active,
+            unlimited: state.tempAllow.unlimited,
             remainingMs: state.tempAllow.remainingMs,
           }));
+        }
+        case '/api/wifi-bridge/vehicle-files-allow': {
+          searchParams.delete('token');
+          const enabled = searchParams.get('enabled') === '1';
+          vfWrites.push(enabled);
+          state.vehicleFilesAllow = enabled;
+          return response(JSON.stringify({ ok: true, enabled }));
         }
         case '/api/fsd-mock/set': {
           fsdWrites.push(Object.fromEntries(searchParams));
@@ -114,7 +130,7 @@ async function loadPage(upstream = {}) {
   const hermes = vm.runInNewContext('({ applyHermes, applyHermesBlock, HERMES_DOMAIN })', context);
   await flush();
   return {
-    get, writes, fsdWrites, state, hermes, tempWrites,
+    get, writes, fsdWrites, state, hermes, tempWrites, vfWrites,
     rejectDisable() { rejectDisable = true; },
     stallStatus(stalled) { statusStalled = stalled; },
     statusReads() { return statusReads; },
@@ -312,6 +328,84 @@ test('temporary api-prd allow is blocked while FSD is on and can be stopped earl
   assert.deepEqual(page.tempWrites, [5, 0]);
   assert.equal(page.get('tempAllowStop').style.display, 'none');
   assert.match(page.get('tempAllowMsg').textContent, /已立即封禁/);
+});
+
+test('unlimited api-prd allow for OTA checks stays active until stopped or FSD enables', async () => {
+  const page = await loadPage({ fsdMock: { enabled: false } });
+  const { get, tempWrites, state } = page;
+  get('tempAllowSec').value = 'unlimited';
+  get('tempAllowBtn').onclick();
+  assert.equal(get('tempAllowDialog').open, true);
+  assert.match(get('tempAllowTitle').textContent, /不限时放通/);
+  assert.equal(get('tempAllowDialogSec').textContent, '不限时');
+  assert.equal(get('tempAllowDialogTimed').style.display, 'none');
+  assert.equal(get('tempAllowDialogUnlimited').style.display, '');
+  assert.match(get('tempAllowDialogEnd').textContent, /不会自动结束/);
+
+  await get('tempAllowConfirmBtn').onclick();
+  await flush();
+  assert.deepEqual(tempWrites, ['unlimited']);
+  assert.match(get('tempAllowState').textContent, /不限时放通中/);
+  assert.equal(get('tempAllowStop').style.display, '');
+  assert.equal(get('tempAllowBtn').disabled, true);
+  assert.equal(get('tempAllowSec').disabled, true);
+
+  // Ticking well past any timed window must NOT expire unlimited mode locally.
+  page.tick(60000, 1000);
+  assert.match(get('tempAllowState').textContent, /不限时放通中/);
+  assert.equal(get('tempAllowStop').style.display, '');
+
+  // Manual stop sends seconds=0 and restores idle state.
+  await get('tempAllowStop').onclick();
+  await flush();
+  assert.deepEqual(tempWrites, ['unlimited', 0]);
+  assert.equal(get('tempAllowStop').style.display, 'none');
+  assert.equal(get('tempAllowBtn').disabled, false);
+  assert.match(get('tempAllowMsg').textContent, /已立即封禁/);
+
+  // Page loaded with active unlimited allow from backend syncs UI and reacts when FSD turns on.
+  const resumed = await loadPage({
+    fsdMock: { enabled: false },
+    tempAllow: { active: true, unlimited: true, remainingMs: 0, totalMs: 0 },
+  });
+  assert.equal(resumed.get('tempAllowSec').value, 'unlimited');
+  assert.equal(resumed.get('tempAllowStop').style.display, '');
+  assert.match(resumed.get('tempAllowState').textContent, /不限时放通中/);
+  resumed.state.fsdMock.enabled = true;
+  resumed.state.tempAllow = { active: false, unlimited: false, remainingMs: 0, totalMs: 0 };
+  await resumed.refresh();
+  assert.equal(resumed.get('tempAllowStop').style.display, 'none');
+  assert.match(resumed.get('tempAllowMsg').textContent, /FSD 虚拟服务器已开启/);
+});
+
+test('one-click vehicle-files runtime allow enables, persists in status, and blocks immediately', async () => {
+  const page = await loadPage({ fsdMock: { enabled: true } });
+  const { get, vfWrites } = page;
+  assert.equal(get('vfAllowBtn').disabled, false);
+  assert.equal(get('vfAllowStop').style.display, 'none');
+  assert.match(get('vfAllowState').textContent, /未放行/);
+
+  // Works even when FSD virtual server is ON (independent of api-prd hijack).
+  await get('vfAllowBtn').onclick();
+  await flush();
+  assert.deepEqual(vfWrites, [true]);
+  assert.equal(get('vfAllowBtn').disabled, true);
+  assert.equal(get('vfAllowStop').style.display, '');
+  assert.match(get('vfAllowState').textContent, /放行中.*vehicle-files/);
+  assert.match(get('vfAllowMsg').textContent, /已放行车辆文件域名/);
+
+  await get('vfAllowStop').onclick();
+  await flush();
+  assert.deepEqual(vfWrites, [true, false]);
+  assert.equal(get('vfAllowBtn').disabled, false);
+  assert.equal(get('vfAllowStop').style.display, 'none');
+  assert.match(get('vfAllowState').textContent, /未放行/);
+  assert.match(get('vfAllowMsg').textContent, /已立即封禁车辆文件域名/);
+
+  // Disabled when DNS filtering is turned off.
+  const dnsOff = await loadPage({ dnsEnable: false });
+  assert.equal(dnsOff.get('vfAllowBtn').disabled, true);
+  assert.match(dnsOff.get('vfAllowState').textContent, /DNS 过滤已关闭/);
 });
 
 test('upstream shows the failing SSID, reason and next retry using the device timer', async () => {

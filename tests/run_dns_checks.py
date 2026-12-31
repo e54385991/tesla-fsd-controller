@@ -80,13 +80,14 @@ int recvTestQuery(int, void* out, size_t capacity, int, sockaddr* client, sockle
 }
 #define recvfrom recvTestQuery
 
+void (*onResolve)() = nullptr;
 class DNSWhitelistServer {
   public:
     bool isAllowedDomainCstr(const DNSFilterConfig& cfg, const char* domain, size_t domainLen) const;
     bool isAllowedDomain(const DNSFilterConfig& cfg, const String& domain) const;
     bool processNextRequest(const DNSFilterConfig& cfg, bool upstreamReady);
     int replyCode = -1, forwardedQueries = 0;
-    uint32_t replyIp = 0;
+    uint32_t replyIp = 0, replyTtl = 0, lastClampTtl = 0;
   private:
     bool started_ = true;
     int listenSock_ = 53;
@@ -94,19 +95,21 @@ class DNSWhitelistServer {
     [[maybe_unused]] unsigned cacheHits_ = 0, cacheMisses_ = 0;
     void stop() { started_ = false; }
     void sendErrorResponse(const uint8_t*, size_t, uint16_t, uint16_t code) { replyCode = code; }
-    void sendIPv4Answer(const uint8_t*, size_t, uint16_t, const IPAddress& ip, uint32_t) {
+    void sendIPv4Answer(const uint8_t*, size_t, uint16_t, const IPAddress& ip, uint32_t ttl) {
         replyCode = 0;
         replyIp = ip.value;
+        replyTtl = ttl;
     }
     void sendNoAnswerResponse(const uint8_t*, size_t, uint16_t) { replyCode = 0; }
     void sendBlockedResponse(const uint8_t*, size_t, uint16_t, uint16_t, const char*) { replyCode = 3; }
     void logBlockedRequest(const char*) {}
     bool forwardUpstreamQuery(uint8_t*, size_t, size_t, uint8_t*, size_t, size_t&) {
+        if (onResolve) onResolve();
         ++forwardedQueries;
         return true;
     }
     void cacheAllowedAddressesFromResponse(const char*, const uint8_t*, size_t) {}
-    void clampAnswerTtls(uint8_t*, size_t, uint32_t) {}
+    void clampAnswerTtls(uint8_t*, size_t, uint32_t maxTtl) { lastClampTtl = maxTtl; }
     void sendRawReply(const uint8_t*, size_t) { replyCode = 0; }
 };
 constexpr int WL_CONNECTED = 1;
@@ -114,6 +117,7 @@ struct FakeWiFi {
     std::vector<std::string> queries;
     int status() const { return WL_CONNECTED; }
     int hostByName(const char* domain, IPAddress& ip) {
+        if (onResolve) onResolve();
         queries.emplace_back(domain); ip.value = queries.size(); return 1;
     }
 } WiFi;
@@ -173,12 +177,26 @@ bool gFsdRedirectEnabled = false;
 char gFsdRedirectHosts[256] = {}, gFsdRedirectLast[256] = {};
 IPAddress gFsdRedirectAnswer;
 unsigned gFsdRedirectTotal = 0;
+constexpr size_t kDnsTempAllowIpCapacity = 8;
+constexpr const char* kVehicleFilesDomains[] = {
+    "vehicle-files.prd.cnn1.vn.cloud.tesla.cn",
+    "vehicle-files.prd.cn1.vn.cloud.tesla.cn",
+    "vehicle-files.tesla.cn",
+};
 int gDnsTempAllowMux = 0;
 char gDnsTempAllowDomain[128] = {};
 uint32_t gDnsTempAllowUntilMs = 0;
 uint32_t gDnsTempAllowDurationMs = 0;
 bool gDnsTempAllowActive = false;
-struct DnsTempAllowStatus { bool active = false; uint32_t remainingMs = 0, totalMs = 0; };
+bool gDnsTempAllowUnlimited = false;
+uint32_t gDnsTempAllowIps[kDnsTempAllowIpCapacity] = {};
+size_t gDnsTempAllowIpCount = 0;
+bool gDnsVehicleFilesAllowActive = false;
+uint32_t gDnsVehicleFilesAllowIps[kDnsTempAllowIpCapacity] = {};
+size_t gDnsVehicleFilesAllowIpCount = 0;
+struct DnsTempAllowStatus { bool active = false, unlimited = false; uint32_t remainingMs = 0, totalMs = 0; };
+unsigned gTempAllowRefreshBlockCalls = 0;
+void scheduleBlockedIpRefresh() { ++gTempAllowRefreshBlockCalls; }
 '''
 
 STRICT_PREAMBLE = r'''
@@ -189,6 +207,7 @@ uint32_t gDnsRulesEpoch = 0;
 uint8_t gApNetifIndex = 0;
 uint8_t gIngressNetifIndex = 0;
 bool destinationAllowed(const AllowedAddress* addresses, size_t count, uint32_t ip, uint32_t now);
+void dnsStrictClearAddresses();
 '''
 
 TESTS = r'''
@@ -296,28 +315,78 @@ int main() {
     updateRules(true, true, nullptr);
     assert(dnsApInternetBlockReasons() == kApInternetDnsAllowlistEmpty);
 
-    // Runtime temporary allow: exact host only, deadline-based, wrap-safe.
-    gDnsTempAllowActive = true;
-    std::strcpy(gDnsTempAllowDomain, "api-prd.vn.cloud.tesla.cn");
-    gDnsTempAllowDurationMs = 10000;
+    // Runtime temporary allow: exact host only, deadline-based, wrap-safe, plus unlimited OTA mode.
+    assert(!dnsSetTempAllow("api-prd.vn.cloud.tesla.cn", 0));
+    assert(!dnsSetTempAllow("api-prd.vn.cloud.tesla.cn", 301));
     gTestNowMs = 1000;
-    gDnsTempAllowUntilMs = 11000;
+    assert(dnsSetTempAllow("api-prd.vn.cloud.tesla.cn", 10));
     assert(dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
     assert(dnsTempAllowMatches("API-PRD.VN.CLOUD.TESLA.CN"));
     assert(!dnsTempAllowMatches("api-ap-prd.vn.cloud.tesla.cn"));
     auto tempStatus = dnsGetTempAllowStatus();
-    assert(tempStatus.active && tempStatus.remainingMs == 10000 && tempStatus.totalMs == 10000);
+    assert(tempStatus.active && !tempStatus.unlimited && tempStatus.remainingMs == 10000 && tempStatus.totalMs == 10000);
     gTestNowMs = 11000;
     assert(!dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
     assert(!dnsGetTempAllowStatus().active);
+    dnsTempAllowService();
+    assert(!gDnsTempAllowActive);
     gTestNowMs = UINT32_MAX - 4999;  // deadline wraps past zero
-    gDnsTempAllowUntilMs = 5000;
+    assert(dnsSetTempAllow("api-prd.vn.cloud.tesla.cn", 10));
     assert(dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
     tempStatus = dnsGetTempAllowStatus();
-    assert(tempStatus.active && tempStatus.remainingMs == 10000);
+    assert(tempStatus.active && !tempStatus.unlimited && tempStatus.remainingMs == 10000);
     gTestNowMs = 5001;
     assert(!dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
-    gDnsTempAllowActive = false;
+    dnsTempAllowService();
+    assert(!gDnsTempAllowActive);
+
+    // Unlimited temporary allow (for vehicle OTA update checks): never expires
+    // across millis() wraparound, only ends on explicit dnsClearTempAllow().
+    gTestNowMs = 1000;
+    assert(dnsSetTempAllowUnlimited("API-PRD.VN.CLOUD.TESLA.CN."));
+    assert(dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
+    assert(!dnsTempAllowMatches("api-ap-prd.vn.cloud.tesla.cn"));
+    tempStatus = dnsGetTempAllowStatus();
+    assert(tempStatus.active && tempStatus.unlimited && tempStatus.remainingMs == 0 && tempStatus.totalMs == 0);
+    gTestNowMs = 0x80000000u;
+    dnsTempAllowService();
+    assert(dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
+    assert(dnsGetTempAllowStatus().active && dnsGetTempAllowStatus().unlimited);
+    gTestNowMs = UINT32_MAX;
+    dnsTempAllowService();
+    assert(dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
+    // Switching from unlimited to timed clears the unlimited flag.
+    assert(dnsSetTempAllow("api-prd.vn.cloud.tesla.cn", 5));
+    tempStatus = dnsGetTempAllowStatus();
+    assert(tempStatus.active && !tempStatus.unlimited && tempStatus.remainingMs == 5000);
+    dnsClearTempAllow();
+    assert(!dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
+    assert(!dnsGetTempAllowStatus().active && !dnsGetTempAllowStatus().unlimited);
+
+    // Runtime-only vehicle-files allow: exact 3 domains only, independent of api-prd temp-allow.
+    assert(dnsIsVehicleFilesDomain("vehicle-files.prd.cnn1.vn.cloud.tesla.cn"));
+    assert(dnsIsVehicleFilesDomain("VEHICLE-FILES.PRD.CN1.VN.CLOUD.TESLA.CN."));
+    assert(dnsIsVehicleFilesDomain("vehicle-files.tesla.cn"));
+    assert(!dnsIsVehicleFilesDomain("sub.vehicle-files.tesla.cn"));
+    assert(!dnsIsVehicleFilesDomain("upgrade.vn.cloud.tesla.cn"));
+    assert(!dnsIsVehicleFilesDomain("api-prd.vn.cloud.tesla.cn"));
+    assert(!dnsGetVehicleFilesAllow());
+    assert(!dnsVehicleFilesAllowMatches("vehicle-files.tesla.cn"));
+    dnsSetVehicleFilesAllow(true);
+    assert(dnsGetVehicleFilesAllow());
+    assert(dnsVehicleFilesAllowMatches("vehicle-files.prd.cnn1.vn.cloud.tesla.cn"));
+    assert(dnsVehicleFilesAllowMatches("vehicle-files.prd.cn1.vn.cloud.tesla.cn"));
+    assert(dnsVehicleFilesAllowMatches("VEHICLE-FILES.TESLA.CN"));
+    assert(!dnsVehicleFilesAllowMatches("firmware.tesla.cn"));
+    // Clearing api-prd temp-allow does NOT clear vehicle-files allow, and vice versa.
+    assert(dnsSetTempAllowUnlimited("api-prd.vn.cloud.tesla.cn"));
+    dnsClearTempAllow();
+    assert(dnsGetVehicleFilesAllow());
+    assert(dnsSetTempAllowUnlimited("api-prd.vn.cloud.tesla.cn"));
+    dnsSetVehicleFilesAllow(false);
+    assert(!dnsGetVehicleFilesAllow());
+    assert(dnsTempAllowMatches("api-prd.vn.cloud.tesla.cn"));
+    dnsClearTempAllow();
     gTestNowMs = 0;
 
     // Exercise the local DNS entry point. Cached entries cannot answer a
@@ -355,6 +424,61 @@ int main() {
     assert(dns.forwardedQueries == priorForwardedQueries && WiFi.queries.empty());
     updateRules(true, true, "example.com");
     assert(dnsApInternetBlockReasons() == 0);
+
+    // Unlimited temporary allow in processNextRequest: bypasses blocklist and
+    // clamps DNS TTL to 5 s (not 1 s) so manual Block Now takes effect quickly.
+    {
+        DNSFilterConfig blkRules{true, "example.com", "api-prd.vn.cloud.tesla.cn"};
+        dnsPublishApInternetPolicy(blkRules);
+        incomingQuery = {0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+                         7, 'a', 'p', 'i', '-', 'p', 'r', 'd',
+                         2, 'v', 'n', 5, 'c', 'l', 'o', 'u', 'd',
+                         5, 't', 'e', 's', 'l', 'a', 2, 'c', 'n', 0,
+                         0, 1, 0, 1};
+        assert(dnsSetTempAllowUnlimited("api-prd.vn.cloud.tesla.cn"));
+        dns.lastClampTtl = 0;
+        dns.replyTtl = 0;
+#ifdef WIFI_BRIDGE_STRICT_ALLOWLIST
+        dnsStrictSetApInterface(2);
+        assert(dns.processNextRequest(blkRules, true) && dns.replyCode == 0);
+        assert(dns.replyTtl == 5u);
+        WiFi.queries.clear();
+        dnsStrictSetApInterface(0);
+#else
+        assert(dns.processNextRequest(blkRules, true) && dns.replyCode == 0);
+        assert(dns.lastClampTtl == 5u);
+#endif
+        dnsClearTempAllow();
+        assert(dns.processNextRequest(blkRules, true) && dns.replyCode == 3);
+
+        // Vehicle-files runtime allow bypasses blocklist and clamps DNS TTL to 5 s.
+        DNSFilterConfig vfRules{true, "example.com", "vehicle-files.tesla.cn upgrade.vn.cloud.tesla.cn"};
+        dnsPublishApInternetPolicy(vfRules);
+        incomingQuery = {0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+                         13, 'v', 'e', 'h', 'i', 'c', 'l', 'e', '-', 'f', 'i', 'l', 'e', 's',
+                         5, 't', 'e', 's', 'l', 'a', 2, 'c', 'n', 0,
+                         0, 1, 0, 1};
+        assert(dns.processNextRequest(vfRules, true) && dns.replyCode == 3);
+        dnsSetVehicleFilesAllow(true);
+        dns.lastClampTtl = 0;
+        dns.replyTtl = 0;
+#ifdef WIFI_BRIDGE_STRICT_ALLOWLIST
+        dnsStrictSetApInterface(2);
+        assert(dns.processNextRequest(vfRules, true) && dns.replyCode == 0);
+        assert(dns.replyTtl == 5u);
+        WiFi.queries.clear();
+        dnsStrictSetApInterface(0);
+#else
+        assert(dns.processNextRequest(vfRules, true) && dns.replyCode == 0);
+        assert(dns.lastClampTtl == 5u);
+#endif
+        onResolve = [] { dnsSetVehicleFilesAllow(false); };
+        assert(dns.processNextRequest(vfRules, true) && dns.replyCode == 5);
+        onResolve = nullptr;
+        WiFi.queries.clear();
+        assert(dns.processNextRequest(vfRules, true) && dns.replyCode == 3);
+        dnsPublishApInternetPolicy(rules);
+    }
 
     DNSFilterConfig hermes{true,
         "HERMES-PRD.vn.cloud.tesla.cn., qq.com;hermes-prd.vn.cloud.tesla.cn\n tesla.cn",
@@ -464,6 +588,28 @@ int main() {
     assert(dnsHookIp4CanForwardPacket(apToHttps443.data(), apToHttps443.size(), 0x01010101u) == -1);
     gTestNowMs = 4400000; // t = 4400s (>1800s idle -> expired)
     assert(dnsHookIp4CanForwardPacket(apToHttps443.data(), apToHttps443.size(), 0x01010101u) == 0);
+    // Runtime Mode 1 (BlocklistIps): shared ELB IP remembered for an active
+    // temporary allow is permitted until cleared.
+    dnsIpPolicySetMode(1);
+    gTestNowMs = 10000;
+    gBlockedIps[0] = {0x01010101u, 10};
+    gBlockedIps[1] = {0x02020202u, 10};
+    gBlockedIpCount = 2;
+    assert(dnsHookIp4CanForwardPacket(apToHttps443.data(), apToHttps443.size(), 0x01010101u) == 0);
+    assert(dnsSetTempAllowUnlimited("api-prd.vn.cloud.tesla.cn"));
+    dnsTempAllowRememberIp(0x01010101u);
+    assert(dnsHookIp4CanForwardPacket(apToHttps443.data(), apToHttps443.size(), 0x02020202u) == 0);
+    assert(dnsHookIp4CanForwardPacket(apToHttps443.data(), apToHttps443.size(), 0x01010101u) == -1);
+    dnsClearTempAllow();
+    assert(dnsHookIp4CanForwardPacket(apToHttps443.data(), apToHttps443.size(), 0x01010101u) == 0);
+    // Vehicle-files runtime allow also bypasses Mode 1 blocklist IPs until disabled.
+    dnsSetVehicleFilesAllow(true);
+    dnsVehicleFilesAllowRememberIp(0x01010101u);
+    assert(dnsHookIp4CanForwardPacket(apToHttps443.data(), apToHttps443.size(), 0x02020202u) == 0);
+    assert(dnsHookIp4CanForwardPacket(apToHttps443.data(), apToHttps443.size(), 0x01010101u) == -1);
+    dnsSetVehicleFilesAllow(false);
+    assert(dnsHookIp4CanForwardPacket(apToHttps443.data(), apToHttps443.size(), 0x01010101u) == 0);
+    gBlockedIpCount = 0;
     dnsIpPolicySetMode(0);
     gTestNowMs = 0;
 #endif
@@ -613,8 +759,21 @@ def main():
         "bool getRuleByIndex(", "size_t countRules(",
         "bool containsFreshIpLocked(",
         "bool dnsFsdRedirectMatchesHost(const char* hosts, const char* domain) {",
+        "void rememberRuntimeAllowIpLocked(uint32_t* table, size_t& count, uint32_t ipHostOrder) {",
+        "[[maybe_unused]] void dnsTempAllowRememberIp(uint32_t ipHostOrder) {",
+        "[[maybe_unused]] void dnsVehicleFilesAllowRememberIp(uint32_t ipHostOrder) {",
+        "[[maybe_unused]] bool dnsTempAllowMatchesIp(uint32_t ipHostOrder) {",
+        "static bool dnsSetTempAllowInternal(const char* domain, uint32_t durationSeconds, bool unlimited) {",
+        "bool dnsSetTempAllow(const char* domain, uint32_t durationSeconds) {",
+        "bool dnsSetTempAllowUnlimited(const char* domain) {",
+        "void dnsClearTempAllow() {",
+        "void dnsTempAllowService() {",
         "bool dnsTempAllowMatches(const char* domain) {",
         "DnsTempAllowStatus dnsGetTempAllowStatus() {",
+        "bool dnsIsVehicleFilesDomain(const char* domain) {",
+        "void dnsSetVehicleFilesAllow(bool enabled) {",
+        "bool dnsGetVehicleFilesAllow() {",
+        "bool dnsVehicleFilesAllowMatches(const char* domain) {",
         "bool DNSWhitelistServer::isAllowedDomainCstr(",
         "bool DNSWhitelistServer::isAllowedDomain(",
         "void resolveAndRememberDomain(", "size_t buildStagingFiltered(",

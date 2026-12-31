@@ -1381,9 +1381,12 @@ static void setupWebServer() {
         const DnsTempAllowStatus tempAllow = dnsGetTempAllowStatus();
         resp->print(",\"tempAllow\":{\"domain\":\"api-prd.vn.cloud.tesla.cn\",\"active\":");
         resp->print(tempAllow.active ? "true" : "false");
+        resp->print(",\"unlimited\":"); resp->print(tempAllow.unlimited ? "true" : "false");
         resp->print(",\"remainingMs\":"); resp->print(static_cast<unsigned>(tempAllow.remainingMs));
         resp->print(",\"totalMs\":"); resp->print(static_cast<unsigned>(tempAllow.totalMs));
         resp->print("}");
+        resp->print(",\"vehicleFilesAllow\":");
+        resp->print(dnsGetVehicleFilesAllow() ? "true" : "false");
 
         uint32_t totalBlocked = 0;
         auto* entries = blockedCap > 0
@@ -1517,31 +1520,35 @@ static void setupWebServer() {
         req->send(dnsSaved ? 200 : 500, "text/plain", dnsSaved ? "OK" : "DNS settings save failed");
     });
 
-    // Runtime-only temporary allow for the music-login flow. seconds=0 cancels
-    // an active window immediately; otherwise the rule expires on its own and
-    // never touches NVS. Reject while the FSD hijack is enabled because the
-    // hijack takes DNS priority and this window would have no effect.
+    // Runtime-only temporary allow for music login (1..300 s) or OTA update
+    // check (seconds=unlimited). seconds=0 cancels immediately; never touches
+    // NVS. Reject while the FSD hijack is enabled because the hijack takes DNS
+    // priority and this override would have no effect.
     server.on("/api/wifi-bridge/temp-allow", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
         if (!req->hasParam("seconds")) { req->send(400, "text/plain", "missing seconds"); return; }
         String raw = req->getParam("seconds")->value();
         raw.trim();
-        bool numeric = raw.length() > 0 && raw.length() <= 3;
-        for (size_t i = 0; numeric && i < raw.length(); ++i) {
-            if (!isdigit(static_cast<unsigned char>(raw[i]))) numeric = false;
-        }
-        if (!numeric) { req->send(400, "text/plain", "invalid seconds"); return; }
+        const bool unlimited = raw.equalsIgnoreCase("unlimited");
+        int seconds = 0;
+        if (!unlimited) {
+            bool numeric = raw.length() > 0 && raw.length() <= 3;
+            for (size_t i = 0; numeric && i < raw.length(); ++i) {
+                if (!isdigit(static_cast<unsigned char>(raw[i]))) numeric = false;
+            }
+            if (!numeric) { req->send(400, "text/plain", "invalid seconds"); return; }
 
-        const int seconds = raw.toInt();
-        if (seconds == 0) {
-            dnsClearTempAllow();
-            req->send(200, "application/json",
-                      "{\"ok\":true,\"active\":false,\"remainingMs\":0}");
-            return;
-        }
-        if (seconds < 1 || seconds > 300) {
-            req->send(400, "text/plain", "invalid seconds");
-            return;
+            seconds = raw.toInt();
+            if (seconds == 0) {
+                dnsClearTempAllow();
+                req->send(200, "application/json",
+                          "{\"ok\":true,\"active\":false,\"unlimited\":false,\"remainingMs\":0}");
+                return;
+            }
+            if (seconds < 1 || seconds > 300) {
+                req->send(400, "text/plain", "invalid seconds");
+                return;
+            }
         }
 #ifdef CLIENT_CONFIG_HTTPS_ENABLED
         if (fsd_mock::enabled()) {
@@ -1549,16 +1556,42 @@ static void setupWebServer() {
             return;
         }
 #endif
-        if (!dnsSetTempAllow("api-prd.vn.cloud.tesla.cn", static_cast<uint32_t>(seconds))) {
+        const bool ok = unlimited
+            ? dnsSetTempAllowUnlimited("api-prd.vn.cloud.tesla.cn")
+            : dnsSetTempAllow("api-prd.vn.cloud.tesla.cn", static_cast<uint32_t>(seconds));
+        if (!ok) {
             req->send(400, "text/plain", "temp allow failed");
             return;
         }
-        char body[160];
-        snprintf(body, sizeof(body),
-                 "{\"ok\":true,\"domain\":\"api-prd.vn.cloud.tesla.cn\",\"active\":true,"
-                 "\"seconds\":%d,\"remainingMs\":%u}",
-                 seconds, static_cast<unsigned>(seconds * 1000));
+        char body[192];
+        if (unlimited) {
+            snprintf(body, sizeof(body),
+                     "{\"ok\":true,\"domain\":\"api-prd.vn.cloud.tesla.cn\",\"active\":true,"
+                     "\"unlimited\":true,\"remainingMs\":0}");
+        } else {
+            snprintf(body, sizeof(body),
+                     "{\"ok\":true,\"domain\":\"api-prd.vn.cloud.tesla.cn\",\"active\":true,"
+                     "\"unlimited\":false,\"seconds\":%d,\"remainingMs\":%u}",
+                     seconds, static_cast<unsigned>(seconds * 1000));
+        }
         req->send(200, "application/json", body);
+    });
+
+    // Runtime-only toggle for the three vehicle-files domains. Never touches
+    // NVS; reboot restores the default blocklist automatically.
+    server.on("/api/wifi-bridge/vehicle-files-allow", HTTP_GET, [](AsyncWebServerRequest* req) {
+        if (!checkToken(req)) { req->send(403, "text/plain", "UNAUTH"); return; }
+        if (!req->hasParam("enabled")) { req->send(400, "text/plain", "missing enabled"); return; }
+        String raw = req->getParam("enabled")->value();
+        raw.trim();
+        if (raw != "0" && raw != "1") {
+            req->send(400, "text/plain", "invalid enabled");
+            return;
+        }
+        const bool enabled = (raw == "1");
+        dnsSetVehicleFilesAllow(enabled);
+        req->send(200, "application/json",
+                  enabled ? "{\"ok\":true,\"enabled\":true}" : "{\"ok\":true,\"enabled\":false}");
     });
 
     server.on("/api/wifi-bridge/add", HTTP_GET, [](AsyncWebServerRequest* req) {
@@ -2014,9 +2047,10 @@ void loop() {
 #ifndef WIFI_BRIDGE_STRICT_ALLOWLIST
     dnsIpPolicyServiceConfig(gDnsFilterCfg, WiFi.isConnected());
 #endif
-    // Expire the runtime api-prd music-login window once per second. DNS
-    // matching already compares the deadline, so blocking is immediate even
-    // between these service ticks; this only flushes the caches.
+    // Expire a timed runtime api-prd allow window once per second (unlimited
+    // stays active until cleared). DNS matching already compares the deadline,
+    // so blocking is immediate even between these service ticks; this only
+    // flushes the caches.
     static uint32_t lastTempAllowServiceMs = 0;
     const uint32_t tempAllowNowMs = millis();
     if (tempAllowNowMs - lastTempAllowServiceMs >= 1000) {

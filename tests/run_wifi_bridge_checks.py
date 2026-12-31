@@ -55,11 +55,14 @@ def check_static_contracts() -> None:
     dns_src = (ROOT / "include/mod_dns.h").read_text()
     assert "static_cast<uint32_t>(answer) != 0" in dns_src, "dnsSetFsdRedirect must reject 0.0.0.0"
     assert "vTaskDelay(pdMS_TO_TICKS(" in dns_src, "DNS waitForRequest must not busy-spin on error"
-    for needle in ("dnsSetTempAllow(", "dnsClearTempAllow(", "dnsTempAllowService(",
-                   "dnsTempAllowMatches(", "clampAnswerTtls("):
+    for needle in ("dnsSetTempAllow(", "dnsSetTempAllowUnlimited(", "dnsClearTempAllow(",
+                   "dnsTempAllowService(", "dnsTempAllowMatches(", "clampAnswerTtls(",
+                   "dnsSetVehicleFilesAllow(", "dnsVehicleFilesAllowMatches("):
         assert needle in dns_src, f"mod_dns.h missing temporary allow primitive {needle}"
     assert "dnsClearTempAllow();" in FSD_SRC, "FSD hijack must cancel any api-prd temporary allow"
     assert "/api/wifi-bridge/temp-allow" in MAIN_SRC, "management API must expose the temporary allow endpoint"
+    assert "/api/wifi-bridge/vehicle-files-allow" in MAIN_SRC, "management API must expose vehicle-files allow endpoint"
+    assert 'equalsIgnoreCase("unlimited")' in MAIN_SRC, "temporary allow API must support seconds=unlimited"
     assert "dnsClearTempAllow();" in MAIN_SRC, "FSD enable must cancel the temporary allow window"
 
     pio = (ROOT / "platformio.ini").read_text()
@@ -112,6 +115,10 @@ def check_static_contracts() -> None:
         assert needle in ui_src, f"web_ui_manage.h missing {needle}"
     assert 'id="tempAllowSec"' in ui_src and 'id="tempAllowDialog"' in ui_src, \
         "management page must expose the temporary allow controls"
+    assert 'value="unlimited"' in ui_src, \
+        "management page must expose the unlimited temporary allow option"
+    assert 'id="vfAllowBtn"' in ui_src and 'id="vfAllowStop"' in ui_src, \
+        "management page must expose one-click vehicle-files allow controls"
 
 
 PREAMBLE = r'''
@@ -143,7 +150,7 @@ struct String : std::string {
 };
 
 enum wl_status_t { WL_IDLE_STATUS = 0, WL_NO_SSID_AVAIL = 1, WL_CONNECTED = 3, WL_CONNECT_FAILED = 4, WL_CONNECTION_LOST = 5, WL_DISCONNECTED = 6 };
-enum { WIFI_SCAN_RUNNING = -1, WIFI_SCAN_FAILED = -2 };
+constexpr int16_t WIFI_SCAN_RUNNING = -1, WIFI_SCAN_FAILED = -2;
 #define ESP_IDF_VERSION_MAJOR 6
 enum {
     WIFI_REASON_AUTH_EXPIRE = 2,

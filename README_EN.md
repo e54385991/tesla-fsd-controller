@@ -26,9 +26,13 @@ Each environment produces two files in the repository root:
 | `esp32-wifi` | Standard ESP32 | `esp32_wifi_v1.4.35.bin` | Pure Wi-Fi bridge + DNS filter, lean web UI (port `80`), no 443 FSD mock |
 | **`esp32s3-waveshare-wifi`** | **Waveshare ESP32-S3** | **`esp32s3_waveshare_wifi_v1.4.35.bin`** | **Primary build: Wi-Fi bridge + DNS filter + on-demand FSD mock (TLS 1.3), management on port `10010`** |
 
-### Temporary `api-prd` allow for music login
+### Temporary `api-prd` allow for music login / OTA update checks
 
-The management page has a **Temporary allow (music login)** control in the DNS section. Pick 5 / 8 / 10 / 15 / 30 seconds and confirm; only `api-prd.vn.cloud.tesla.cn` is allowed, then the normal blocklist is restored automatically (or press **Block now**). The window is runtime-only (never written to NVS) and is rejected/cancelled while the FSD mock is enabled, because the FSD DNS hijack takes priority. API: `GET /api/wifi-bridge/temp-allow?seconds=10` (`seconds=0` cancels).
+The management page has a **Temporary allow (music login / OTA check)** control in the DNS section. Pick 5 / 8 / 10 / 15 / 30 seconds or **Unlimited (OTA check)** and confirm; only `api-prd.vn.cloud.tesla.cn` is allowed. Timed windows restore the normal blocklist automatically, while unlimited mode stays open until you press **Block now** (or reboot). Both modes are runtime-only (never written to NVS), cap DNS TTL at 5 s, and are rejected/cancelled while the FSD mock is enabled, because the FSD DNS hijack takes priority. API: `GET /api/wifi-bridge/temp-allow?seconds=10` or `GET /api/wifi-bridge/temp-allow?seconds=unlimited` (`seconds=0` cancels).
+
+### One-click runtime allow for vehicle-files domains
+
+Directly below in the DNS section, **One-click allow vehicle-files** lets you allow `vehicle-files.prd.cnn1.vn.cloud.tesla.cn`, `vehicle-files.prd.cn1.vn.cloud.tesla.cn`, and `vehicle-files.tesla.cn` at runtime without writing to NVS (rebooting or pressing **Block now** restores the blocklist immediately; DNS TTL is capped at 5 s). API: `GET /api/wifi-bridge/vehicle-files-allow?enabled=1` (`enabled=0` blocks).
 
 ### TLS compatibility tests
 
